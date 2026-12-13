@@ -140,19 +140,47 @@ CORS_ALLOWED_ORIGINS = [
     'http://127.0.0.1:5173',
 ]
 
-MPESA_ENVIRONMENT = os.getenv('MPESA_ENVIRONMENT', 'sandbox').strip().lower()
-MPESA_API_BASE_URL = (
-    'https://api.safaricom.co.ke'
-    if MPESA_ENVIRONMENT == 'production'
-    else 'https://sandbox.safaricom.co.ke'
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+env_file = BASE_DIR / ".env"
+if env_file.is_file():
+    for line in env_file.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+
+MPESA_CONSUMER_KEY = os.getenv("MPESA_CONSUMER_KEY")
+MPESA_CONSUMER_SECRET = os.getenv("MPESA_CONSUMER_SECRET")
+MPESA_SHORTCODE = os.getenv("MPESA_SHORTCODE")
+MPESA_PASSKEY = os.getenv("MPESA_PASSKEY")
+MPESA_CALLBACK_URL = os.getenv("MPESA_CALLBACK_URL")
+MPESA_ENVIRONMENT = os.getenv("MPESA_ENVIRONMENT", "sandbox").strip().lower()
+
+
+def _positive_int_setting(name, default):
+    try:
+        return max(int(os.getenv(name, str(default))), 1)
+    except (TypeError, ValueError):
+        return default
+
+
+_mpesa_api_base_url = os.getenv("MPESA_API_BASE_URL", "").strip()
+MPESA_API_BASE_URL = _mpesa_api_base_url or (
+    "https://sandbox.safaricom.co.ke"
+    if MPESA_ENVIRONMENT == "sandbox"
+    else "https://api.safaricom.co.ke"
 )
-MPESA_CONSUMER_KEY = os.getenv('MPESA_CONSUMER_KEY', '').strip()
-MPESA_CONSUMER_SECRET = os.getenv('MPESA_CONSUMER_SECRET', '').strip()
-MPESA_SHORTCODE = os.getenv('MPESA_SHORTCODE', '').strip()
-MPESA_PASSKEY = os.getenv('MPESA_PASSKEY', '').strip()
-MPESA_CALLBACK_URL = os.getenv('MPESA_CALLBACK_URL', '').strip()
-MPESA_PAYMENT_HOLD_MINUTES = 15
-OWNER_BOOKING_HOLD_MINUTES = int(os.getenv('OWNER_BOOKING_HOLD_MINUTES', '1440'))
+MPESA_PAYMENT_HOLD_MINUTES = _positive_int_setting(
+    "MPESA_PAYMENT_HOLD_MINUTES",
+    15,
+)
+OWNER_BOOKING_HOLD_MINUTES = _positive_int_setting(
+    "OWNER_BOOKING_HOLD_MINUTES",
+    1440,
+)
+
 
 HOSTEL_SEMESTER_FEES = {
     'hostel-1': 3000,

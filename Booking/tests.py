@@ -15,6 +15,7 @@ from .models import (
     Booking,
     CampusBed,
     CaretakerHostelAssignment,
+    CaretakerNotification,
     CheckoutRequest,
     Complaint,
     ContactMessage,
@@ -516,6 +517,38 @@ class PublicHostelDirectoryApiTests(TestCase):
             [item['name'] for item in facilities_search.json()['hostels']],
             ['Acacia House'],
         )
+
+    def test_directory_filters_by_budget_and_availability_and_sorts_by_price(self):
+        budget_response = self.client.get(
+            reverse('public-hostel-directory'),
+            {'max_price': '2000', 'sort': 'price_asc'},
+        )
+        self.assertEqual(budget_response.status_code, 200)
+        prices = [Decimal(item['price']) for item in budget_response.json()['hostels']]
+        self.assertTrue(prices)
+        self.assertTrue(all(price <= Decimal('2000') for price in prices))
+        self.assertEqual(prices, sorted(prices))
+
+        available_response = self.client.get(
+            reverse('public-hostel-directory'),
+            {'available_only': 'true', 'university': 'Kisii University'},
+        )
+        self.assertEqual(available_response.status_code, 200)
+        listings = available_response.json()['hostels']
+        self.assertTrue(listings)
+        self.assertTrue(all(item['available_bed_count'] > 0 for item in listings))
+
+    def test_directory_rejects_invalid_budget_or_sort_values(self):
+        invalid_budget = self.client.get(
+            reverse('public-hostel-directory'),
+            {'max_price': 'not-a-number'},
+        )
+        invalid_sort = self.client.get(
+            reverse('public-hostel-directory'),
+            {'sort': 'random'},
+        )
+        self.assertEqual(invalid_budget.status_code, 400)
+        self.assertEqual(invalid_sort.status_code, 400)
 
     def test_details_page_data_and_verified_student_reviews(self):
         campus_details = self.client.get(
@@ -2422,6 +2455,26 @@ class MpesaPaymentApiTests(TestCase):
         },
     )
     def test_verified_payment_confirms_booking_and_downloads_receipt(self, initiate):
+        UserProfile.objects.create(
+            user=self.user,
+            role='student',
+            full_name='Payer Student',
+            registration_number='REG-100',
+            university='Kisii University',
+            course='Computer Science',
+            year_of_study=2,
+            phone_number='0711111111',
+        )
+        caretaker = get_user_model().objects.create_user(
+            username='campuscaretaker',
+            email='campuscaretaker@example.com',
+            password='Violet-River-82!',
+        )
+        UserProfile.objects.create(user=caretaker, role='caretaker')
+        CaretakerHostelAssignment.objects.create(
+            caretaker=caretaker,
+            campus_hostel_slug='hostel-1',
+        )
         self.client.post(
             reverse('booking-payment', args=[self.booking_id]),
             data=json.dumps({'phone_number': '0712345678'}),
@@ -2452,9 +2505,48 @@ class MpesaPaymentApiTests(TestCase):
         )
 
         self.assertEqual(callback_response.status_code, 200)
+        duplicate_callback = self.client.post(
+            reverse('mpesa-callback'),
+            data=json.dumps(
+                {
+                    'Body': {
+                        'stkCallback': {
+                            'CheckoutRequestID': 'ws_CO_paid',
+                            'ResultCode': 0,
+                            'ResultDesc': 'The service request is processed successfully.',
+                            'CallbackMetadata': {
+                                'Item': [
+                                    {'Name': 'Amount', 'Value': 6000},
+                                    {'Name': 'MpesaReceiptNumber', 'Value': 'QWE12345'},
+                                    {'Name': 'PhoneNumber', 'Value': 254712345678},
+                                ],
+                            },
+                        },
+                    },
+                }
+            ),
+            content_type='application/json',
+        )
+        self.assertEqual(duplicate_callback.status_code, 200)
         booking = Booking.objects.get(pk=self.booking_id)
         self.assertEqual(booking.status, 'confirmed')
         self.assertEqual(booking.payment.status, 'paid')
+        notification = CaretakerNotification.objects.get(
+            caretaker=caretaker,
+            booking_type='campus',
+            booking_id=self.booking_id,
+        )
+        self.assertEqual(notification.details['student']['name'], 'Payer Student')
+        self.assertEqual(notification.details['student']['registration_number'], 'REG-100')
+        self.assertEqual(notification.details['allocation']['room'], 'K1')
+        self.assertEqual(notification.details['payment']['receipt_number'], 'QWE12345')
+        caretaker_client = Client()
+        caretaker_client.force_login(caretaker)
+        caretaker_dashboard = caretaker_client.get(reverse('caretaker-dashboard')).json()
+        self.assertEqual(len(caretaker_dashboard['payment_notifications']), 1)
+        notifications_response = caretaker_client.get(reverse('caretaker-notifications'))
+        self.assertEqual(notifications_response.status_code, 200)
+        self.assertEqual(len(notifications_response.json()['payment_notifications']), 1)
         receipt_response = self.client.get(
             reverse('booking-receipt', args=[self.booking_id])
         )
@@ -2598,6 +2690,24 @@ class ManagedBookingMpesaPaymentApiTests(TestCase):
         },
     )
     def test_approved_booking_starts_payment_and_callback_credits_receipt_once(self, initiate):
+        student_profile = self.student.booking_profile
+        student_profile.full_name = 'Managed Student'
+        student_profile.registration_number = 'REG-200'
+        student_profile.university = 'Nairobi University'
+        student_profile.course = 'Engineering'
+        student_profile.year_of_study = 3
+        student_profile.phone_number = '0722222222'
+        student_profile.save()
+        caretaker = get_user_model().objects.create_user(
+            username='managedcaretaker',
+            email='managedcaretaker@example.com',
+            password='Violet-River-82!',
+        )
+        UserProfile.objects.create(user=caretaker, role='caretaker')
+        CaretakerHostelAssignment.objects.create(
+            caretaker=caretaker,
+            owner_hostel=self.booking.bed.room.building.hostel,
+        )
         response = self.client.post(
             reverse('owner-booking-payment', args=[self.booking.pk]),
             data=json.dumps({'phone_number': '0712345678'}),
@@ -2660,6 +2770,19 @@ class ManagedBookingMpesaPaymentApiTests(TestCase):
                 ('rent', Decimal('6500.00'), 'MPE12345'),
             ],
         )
+        notification = CaretakerNotification.objects.get(
+            caretaker=caretaker,
+            booking_type='managed',
+            booking_id=self.booking.pk,
+        )
+        self.assertEqual(notification.details['student']['name'], 'Managed Student')
+        self.assertEqual(notification.details['allocation']['building'], 'North Wing')
+        self.assertEqual(notification.details['allocation']['room'], 'N1')
+        self.assertEqual(notification.details['allocation']['bed'], 'Bed 1')
+        caretaker_client = Client()
+        caretaker_client.force_login(caretaker)
+        caretaker_dashboard = caretaker_client.get(reverse('caretaker-dashboard')).json()
+        self.assertEqual(len(caretaker_dashboard['payment_notifications']), 1)
         dashboard = self.client.get(reverse('student-dashboard')).json()
         managed_application = next(
             item for item in dashboard['applications']

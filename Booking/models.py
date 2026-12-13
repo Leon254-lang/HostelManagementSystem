@@ -308,6 +308,27 @@ class CaretakerHostelAssignment(models.Model):
         ]
 
 
+class CaretakerNotification(models.Model):
+    caretaker = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='caretaker_notifications',
+    )
+    booking_type = models.CharField(max_length=10)
+    booking_id = models.PositiveIntegerField()
+    details = models.JSONField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('-created_at',)
+        constraints = [
+            models.UniqueConstraint(
+                fields=('caretaker', 'booking_type', 'booking_id'),
+                name='unique_caretaker_payment_notification',
+            ),
+        ]
+
+
 class OwnerBuilding(models.Model):
     hostel = models.ForeignKey(
         OwnerHostel,

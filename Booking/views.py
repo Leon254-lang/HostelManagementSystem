@@ -26,6 +26,7 @@ from .models import (
     Booking,
     CampusBed,
     CaretakerHostelAssignment,
+    CaretakerNotification,
     CheckoutLineItem,
     CheckoutRequest,
     Complaint,
@@ -3027,6 +3028,16 @@ def _caretaker_booking_payload(booking, booking_type, hostel, hostel_key, room, 
     }
 
 
+def _caretaker_payment_notifications(caretaker):
+    return [{
+        'id': notification.pk,
+        'created_at': notification.created_at.isoformat(),
+        **notification.details,
+    } for notification in CaretakerNotification.objects.filter(
+        caretaker=caretaker,
+    ).order_by('-created_at')[:50]]
+
+
 @require_GET
 def caretaker_dashboard(request):
     caretaker_error = _caretaker_required(request)
@@ -3143,6 +3154,7 @@ def caretaker_dashboard(request):
     return JsonResponse({
         'hostels': list(hostel_cards.values()),
         'bookings': bookings,
+        'payment_notifications': _caretaker_payment_notifications(request.user),
         'maintenance_issues': [{
             'id': issue.pk,
             'hostel': issue.owner_hostel.name if issue.owner_hostel else HOSTELS_BY_SLUG[
@@ -3155,6 +3167,16 @@ def caretaker_dashboard(request):
             'admin_note': issue.admin_note,
             'created_at': issue.created_at.isoformat(),
         } for issue in issues],
+    })
+
+
+@require_GET
+def caretaker_notifications(request):
+    caretaker_error = _caretaker_required(request)
+    if caretaker_error:
+        return caretaker_error
+    return JsonResponse({
+        'payment_notifications': _caretaker_payment_notifications(request.user),
     })
 
 
@@ -4313,8 +4335,24 @@ def public_hostel_directory(request):
     _expire_pending_owner_bookings()
     selected_university = request.GET.get('university', '').strip()
     search_term = request.GET.get('q', '').strip()
+    max_price_text = request.GET.get('max_price', '').strip()
+    available_only_text = request.GET.get('available_only', '').strip().casefold()
+    sort_order = request.GET.get('sort', 'name').strip().casefold()
     if len(selected_university) > 180 or len(search_term) > 120:
         return JsonResponse({'error': 'Search fields exceed their allowed length.'}, status=400)
+    if sort_order not in ('name', 'price_asc', 'price_desc', 'availability'):
+        return JsonResponse({'error': 'The selected sort option is not supported.'}, status=400)
+
+    max_price = None
+    if max_price_text:
+        try:
+            max_price = Decimal(max_price_text)
+            if max_price < 0:
+                raise InvalidOperation
+        except (InvalidOperation, ValueError):
+            return JsonResponse({'error': 'Maximum monthly rent must be a valid amount.'}, status=400)
+
+    available_only = available_only_text in ('1', 'true', 'yes')
 
     university_names = {}
     for university in (*UNIVERSITY_OPTIONS, *OwnerHostel.objects.filter(
@@ -4345,8 +4383,12 @@ def public_hostel_directory(request):
             today,
             today + timedelta(days=1),
         )
+        if available_only and available_bed_count <= 0:
+            continue
         semester_price = Decimal(str(settings.HOSTEL_SEMESTER_FEES[hostel['slug']]))
         monthly_price = (semester_price / Decimal('4')).quantize(Decimal('0.01'))
+        if max_price is not None and monthly_price > max_price:
+            continue
         campus_hostels.append({
             'id': hostel['slug'],
             'slug': hostel['slug'],
@@ -4391,7 +4433,11 @@ def public_hostel_directory(request):
             today,
             today + timedelta(days=1),
         )
+        if available_only and not available_beds.exists():
+            continue
         monthly_rent = _monthly_rent_details(hostel)
+        if max_price is not None and Decimal(monthly_rent['price']) > max_price:
+            continue
         managed_hostels.append({
             'id': hostel.pk,
             'slug': hostel.slug,
@@ -4425,10 +4471,18 @@ def public_hostel_directory(request):
             'photos': _hostel_photo_payload(hostel),
         })
 
-    listings = sorted(
-        [*campus_hostels, *managed_hostels],
-        key=lambda hostel: (hostel['name'].casefold(), hostel['kind']),
-    )
+    listings = [*campus_hostels, *managed_hostels]
+    if sort_order == 'price_asc':
+        listings.sort(key=lambda hostel: (Decimal(hostel['price']), hostel['name'].casefold()))
+    elif sort_order == 'price_desc':
+        listings.sort(key=lambda hostel: (Decimal(hostel['price']), hostel['name'].casefold()), reverse=True)
+    elif sort_order == 'availability':
+        listings.sort(key=lambda hostel: (
+            -int(hostel['available_bed_count']),
+            hostel['name'].casefold(),
+        ))
+    else:
+        listings.sort(key=lambda hostel: (hostel['name'].casefold(), hostel['kind']))
     return JsonResponse({
         'universities': sorted(university_names.values(), key=str.casefold),
         'hostels': listings,
@@ -5633,6 +5687,98 @@ def booking_receipt(request, booking_id):
     return response
 
 
+def _notify_caretakers_of_payment(booking_type, booking, payment, receipt_number):
+    if booking_type == 'campus':
+        hostel_name = booking.hostel_name
+        hostel_key = booking.hostel_slug
+        student = booking.user
+        building_name = ''
+        room_code = booking.room.code if booking.room else ''
+        bed_code = booking.bed.code if booking.bed else ''
+        guests = booking.guests
+        start_date = booking.check_in
+        end_date = booking.check_out
+        special_requests = booking.special_requests
+        emergency_contact_name = booking.emergency_contact_name
+        emergency_contact_phone = booking.emergency_contact_phone
+        caretaker_ids = CaretakerHostelAssignment.objects.filter(
+            campus_hostel_slug=hostel_key,
+        ).values_list('caretaker_id', flat=True)
+    else:
+        bed = booking.bed
+        room = bed.room
+        building = room.building
+        hostel = building.hostel
+        hostel_name = hostel.name
+        hostel_key = str(hostel.pk)
+        student = booking.student
+        building_name = building.name
+        room_code = room.code
+        bed_code = bed.code
+        guests = 1
+        start_date = booking.check_in
+        end_date = booking.check_out
+        special_requests = booking.special_requests
+        emergency_contact_name = booking.emergency_contact_name
+        emergency_contact_phone = booking.emergency_contact_phone
+        caretaker_ids = CaretakerHostelAssignment.objects.filter(
+            owner_hostel=hostel,
+        ).values_list('caretaker_id', flat=True)
+
+    profile = UserProfile.objects.filter(user=student).first() if student else None
+    details = {
+        'booking_reference': (
+            f'CP-{booking.pk:06d}'
+            if booking_type == 'campus'
+            else f'OH-{booking.pk:06d}'
+        ),
+        'booking_type': booking_type,
+        'student': {
+            'name': (
+                (profile.full_name if profile else '')
+                or (booking.guest_name if booking_type == 'campus' else student.get_username())
+            ),
+            'username': student.get_username() if student else '',
+            'email': student.email if student else booking.guest_email,
+            'phone_number': profile.phone_number if profile else '',
+            'registration_number': (
+                profile.registration_number or ''
+                if profile else ''
+            ),
+            'university': profile.university if profile else '',
+            'course': profile.course if profile else '',
+            'year_of_study': profile.year_of_study if profile else None,
+            'emergency_contact_name': emergency_contact_name,
+            'emergency_contact_phone': emergency_contact_phone,
+        },
+        'allocation': {
+            'hostel': hostel_name,
+            'building': building_name,
+            'room': room_code or 'Not assigned',
+            'bed': bed_code or 'Not assigned',
+            'check_in': start_date.isoformat(),
+            'check_out': end_date.isoformat(),
+            'guests': guests,
+            'special_requests': special_requests,
+        },
+        'payment': {
+            'amount': str(payment.amount),
+            'currency': 'KES',
+            'receipt_number': receipt_number,
+            'phone_number': payment.phone_number,
+            'paid_at': payment.paid_at.isoformat() if payment.paid_at else '',
+        },
+    }
+
+    for caretaker_id in caretaker_ids:
+        CaretakerNotification.objects.get_or_create(
+            caretaker_id=caretaker_id,
+            booking_type=booking_type,
+            booking_id=booking.pk,
+            defaults={'details': details},
+        )
+
+
 @csrf_exempt
 @require_POST
 def mpesa_callback(request):
@@ -5771,6 +5917,12 @@ def mpesa_callback(request):
                         'paid_at',
                         'updated_at',
                     ))
+                    _notify_caretakers_of_payment(
+                        'managed',
+                        booking,
+                        owner_payment,
+                        receipt_number,
+                    )
                     _record_activity(
                         booking.student,
                         'mpesa_payment_confirmed',
@@ -5864,6 +6016,12 @@ def mpesa_callback(request):
                     payment.booking.user,
                     'mpesa_payment_confirmed',
                     f'M-Pesa payment {payment.pk} was confirmed for booking {payment.booking_id}.',
+                )
+                _notify_caretakers_of_payment(
+                    'campus',
+                    payment.booking,
+                    payment,
+                    payment.receipt_number,
                 )
                 return JsonResponse({'ResultCode': 0, 'ResultDesc': 'Accepted'})
 

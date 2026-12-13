@@ -63,6 +63,7 @@ urlpatterns = [
         name='admin-maintenance-decision',
     ),
     path('caretaker/dashboard/', views.caretaker_dashboard, name='caretaker-dashboard'),
+    path('caretaker/notifications/', views.caretaker_notifications, name='caretaker-notifications'),
     path(
         'caretaker/bookings/<str:booking_type>/<int:booking_id>/attendance/',
         views.caretaker_booking_attendance,
