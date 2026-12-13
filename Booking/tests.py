@@ -176,6 +176,7 @@ class AuthenticationApiTests(TestCase):
                 login_response.json()['user']['student_verification_status'],
                 'pending',
             )
+            self.assertEqual(login_response.json()['user']['full_name'], 'Avery Example')
             self.assertEqual(self.client.get(reverse('hostel-list')).status_code, 403)
             self.assertEqual(
                 self.client.get(reverse('auth-session')).json()['user']['username'],
@@ -508,6 +509,7 @@ class PublicHostelDirectoryApiTests(TestCase):
         self.assertEqual(managed_hostel['facilities'], ['Wi-Fi', 'water', 'security'])
         self.assertEqual(managed_hostel['gender_policy'], 'female')
         self.assertEqual(managed_hostel['distance_to_university_km'], '2.40')
+        self.assertEqual(managed_hostel['payment_terms'], 'KES 12,000 per semester')
 
         facilities_search = self.client.get(
             reverse('public-hostel-directory'),

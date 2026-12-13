@@ -299,6 +299,7 @@ def _read_json_object(request):
 def _user_payload(user):
     profile = UserProfile.objects.filter(user=user).only(
         'role',
+        'full_name',
         'is_seeded_owner',
         'is_seeded_admin',
         'student_verification_status',
@@ -310,6 +311,7 @@ def _user_payload(user):
     return {
         'username': user.get_username(),
         'email': user.email,
+        'full_name': profile.full_name if profile else '',
         'role': role,
         'student_verification_status': (
             profile.student_verification_status
@@ -4454,6 +4456,7 @@ def public_hostel_directory(request):
             'price': monthly_rent['price'],
             'price_label': 'per student / month',
             'price_note': monthly_rent['note'],
+            'payment_terms': hostel.payment_terms,
             'room_types': _room_type_labels(
                 OwnerRoom.objects.filter(building__hostel=hostel)
                 .annotate(capacity=Count('beds'))
