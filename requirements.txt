@@ -1,0 +1,5 @@
+Django==6.1.4
+django-cors-headers==4.9.0
+djangorestframework==3.18.3
+python-dotenv==1.2.4
+requests==2.34.2
