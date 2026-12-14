@@ -1,4 +1,5 @@
 import csv
+import os
 import json
 import logging
 import re
@@ -6,6 +7,8 @@ from calendar import monthrange
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, ROUND_UP
 from json import JSONDecodeError
+from io import BytesIO
+from xml.sax.saxutils import escape
 
 from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model, login, logout
@@ -21,6 +24,15 @@ from django.utils.dateparse import parse_date
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt, ensure_csrf_cookie
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
+import reportlab
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import mm
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from .models import (
     Booking,
@@ -974,6 +986,14 @@ def _owner_booking_payload(booking):
                 'method': payment.method,
                 'reference': payment.reference,
                 'paid_at': payment.paid_at.isoformat(),
+                'finance_verified_at': (
+                    payment.finance_verified_at.isoformat()
+                    if payment.finance_verified_at else ''
+                ),
+                'finance_verified_by': (
+                    payment.finance_verified_by.get_username()
+                    if payment.finance_verified_by else ''
+                ),
             }
             for payment in payments
         ],
@@ -1552,9 +1572,10 @@ def student_dashboard(request):
             booking.initial_amount - rent_paid - deposit_paid,
             Decimal('0.00'),
         )
+        fully_paid = booking.initial_amount > 0 and payment_balance <= 0
         payment_attempt = managed_payment_attempts.get(booking.pk)
         payment_status = (
-            'paid' if payment_balance <= 0
+            'paid' if fully_paid
             else payment_attempt.status if payment_attempt
             else 'recorded' if rent_paid + deposit_paid > 0
             else 'not started'
@@ -1578,7 +1599,14 @@ def student_dashboard(request):
             'payment_message': (
                 payment_attempt.result_description
                 if payment_attempt and payment_attempt.status == 'failed'
+                else payment_attempt.result_description or 'M-Pesa payment successful.'
+                if payment_attempt and payment_attempt.status == 'paid'
                 else ''
+            ),
+            'payment_receipt_url': (
+                f'/api/students/managed-mpesa-payments/{payment_attempt.pk}/receipt/'
+                if payment_attempt and payment_attempt.status == 'paid'
+                else None
             ),
             'arrival_confirmed_at': (
                 booking.arrival_confirmed_at.isoformat()
@@ -1590,6 +1618,10 @@ def student_dashboard(request):
             ),
             'amount': str(booking.initial_amount),
             'payment_balance': str(payment_balance),
+            'receipt_url': (
+                f'/api/students/managed-bookings/{booking.pk}/receipt/'
+                if fully_paid else None
+            ),
             'rent_due': str(booking.rent_due_amount),
             'rent_paid': str(rent_paid),
             'rent_balance': str(max(booking.rent_due_amount - rent_paid, Decimal('0.00'))),
@@ -1831,7 +1863,8 @@ def owner_dashboard(request):
         'student',
         'bed__room__building__hostel',
     ).prefetch_related(
-        'rent_payments__refunds'
+        'rent_payments__refunds',
+        'rent_payments__finance_verified_by',
     )
     return JsonResponse({
         'hostels': hostel_payloads,
@@ -2457,7 +2490,18 @@ def admin_dashboard(request):
         'created_at': (
             payment.paid_at or payment.created_at
         ).isoformat(),
-    } for payment in Payment.objects.select_related('booking__user').all()]
+        'finance_verified_at': (
+            payment.finance_verified_at.isoformat()
+            if payment.finance_verified_at else ''
+        ),
+        'finance_verified_by': (
+            payment.finance_verified_by.get_username()
+            if payment.finance_verified_by else ''
+        ),
+    } for payment in Payment.objects.select_related(
+        'booking__user',
+        'finance_verified_by',
+    ).all()]
     payments.extend({
         'id': payment.pk,
         'type': 'Managed-hostel rent',
@@ -2467,7 +2511,18 @@ def admin_dashboard(request):
         'status': payment.method,
         'reference': payment.reference or 'Not provided',
         'created_at': payment.paid_at.isoformat(),
-    } for payment in OwnerRentPayment.objects.select_related('booking__student').all())
+        'finance_verified_at': (
+            payment.finance_verified_at.isoformat()
+            if payment.finance_verified_at else ''
+        ),
+        'finance_verified_by': (
+            payment.finance_verified_by.get_username()
+            if payment.finance_verified_by else ''
+        ),
+    } for payment in OwnerRentPayment.objects.select_related(
+        'booking__student',
+        'finance_verified_by',
+    ).all())
     payments.sort(key=lambda item: item['created_at'], reverse=True)
     campus_refunded_totals = dict(
         PaymentRefund.objects.filter(campus_payment__isnull=False)
@@ -2882,15 +2937,24 @@ def _caretaker_payment_summary(booking, booking_type):
         required = Decimal(booking.amount_due)
         payment = Payment.objects.filter(booking=booking).first()
         paid = Decimal('0.00')
+        verified_paid = Decimal('0.00')
+        verified_satisfied = False
         if payment and payment.status == 'paid':
             refunded = PaymentRefund.objects.filter(
                 campus_payment=payment,
                 status='processed',
             ).aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
             paid = max(Decimal(payment.amount) - refunded, Decimal('0.00'))
+            if payment.finance_verified_at:
+                verified_paid = paid
+                verified_satisfied = verified_paid >= required
     else:
+        rent_due = (
+            booking.rent_due_amount
+            or booking.bed.room.building.hostel.rent_amount
+        )
         required = booking.initial_amount or (
-            booking.rent_due_amount + booking.deposit_due_amount
+            rent_due + booking.deposit_due_amount
         )
         payments = list(
             OwnerRentPayment.objects.filter(booking=booking).prefetch_related('refunds')
@@ -2899,10 +2963,20 @@ def _caretaker_payment_summary(booking, booking_type):
             _net_rent_payments(payments, 'rent')
             + _net_rent_payments(payments, 'deposit')
         )
+        verified_payments = [
+            payment for payment in payments if payment.finance_verified_at
+        ]
+        verified_paid = (
+            _net_rent_payments(verified_payments, 'rent')
+            + _net_rent_payments(verified_payments, 'deposit')
+        )
+        verified_satisfied = bool(verified_payments) and verified_paid >= required
     return {
         'required': required,
         'paid': paid,
         'satisfied': paid >= required,
+        'verified_paid': verified_paid,
+        'verified_satisfied': verified_satisfied,
     }
 
 
@@ -2991,6 +3065,7 @@ def _caretaker_booking_payload(booking, booking_type, hostel, hostel_key, room, 
         'payment_required': str(payment['required']),
         'payment_received': str(payment['paid']),
         'payment_satisfied': payment['satisfied'],
+        'payment_verified': payment['verified_satisfied'],
         'check_in': booking.check_in.isoformat(),
         'check_out': booking.check_out.isoformat(),
         'move_in_date': (
@@ -3037,7 +3112,10 @@ def _caretaker_payment_notifications(caretaker):
         **notification.details,
     } for notification in CaretakerNotification.objects.filter(
         caretaker=caretaker,
-    ).order_by('-created_at')[:50]]
+    ).order_by('-created_at')
+    if (
+        (notification.details or {}).get('payment', {}).get('finance_verified_at')
+    )][:50]
 
 
 @require_GET
@@ -3240,10 +3318,6 @@ def caretaker_booking_attendance(request, booking_type, booking_id):
             if missing_checks:
                 return JsonResponse({'error': ' '.join(missing_checks)}, status=400)
 
-            if booking_type == 'managed':
-                booking.bed = OwnerBed.objects.select_for_update().get(pk=booking.bed_id)
-            elif booking.bed_id:
-                booking.bed = CampusBed.objects.select_for_update().get(pk=booking.bed_id)
             payment = _caretaker_payment_summary(booking, booking_type)
             if not payment['satisfied']:
                 return JsonResponse({
@@ -3252,6 +3326,15 @@ def caretaker_booking_attendance(request, booking_type, booking_id):
                         f"the required amount ({payment['required']:.2f})."
                     ),
                 }, status=409)
+            if not payment['verified_satisfied']:
+                return JsonResponse({
+                    'error': 'Finance must verify the required payment before check-in.',
+                }, status=409)
+
+            if booking_type == 'managed':
+                booking.bed = OwnerBed.objects.select_for_update().get(pk=booking.bed_id)
+            elif booking.bed_id:
+                booking.bed = CampusBed.objects.select_for_update().get(pk=booking.bed_id)
             if not _caretaker_bed_is_usable(booking, booking_type):
                 return JsonResponse({
                     'error': 'The booking has no available assigned bed. Resolve the bed allocation before check-in.',
@@ -3708,7 +3791,10 @@ def finance_dashboard(request):
     approved_bookings = OwnerBooking.objects.filter(status='approved').select_related(
         'student',
         'bed__room__building__hostel',
-    ).prefetch_related('rent_payments__refunds')
+    ).prefetch_related(
+        'rent_payments__refunds',
+        'rent_payments__finance_verified_by',
+    )
     for booking in approved_bookings:
         hostel = booking.bed.room.building.hostel
         paid = _owner_net_rent_paid(booking)
@@ -3823,6 +3909,46 @@ def finance_verify_payment(request, source_type, payment_id):
         payment.finance_verified_at = now
         payment.finance_verified_by = request.user
         payment.save(update_fields=('finance_verified_at', 'finance_verified_by'))
+        if source_type == 'campus':
+            _notify_caretakers_of_verified_payment(
+                'campus',
+                payment.booking,
+                payment.amount,
+                payment.receipt_number or payment.checkout_request_id or 'Not issued',
+                payment.phone_number,
+                payment.paid_at,
+                payment.finance_verified_at,
+                request.user,
+            )
+        else:
+            booking = OwnerBooking.objects.select_for_update().get(
+                pk=payment.booking_id,
+            )
+            summary = _caretaker_payment_summary(booking, 'managed')
+            if summary['verified_satisfied']:
+                verified_payments = list(
+                    OwnerRentPayment.objects.filter(
+                        booking=booking,
+                        finance_verified_at__isnull=False,
+                    ).order_by('paid_at')
+                )
+                receipt_references = list(dict.fromkeys(
+                    item.reference for item in verified_payments if item.reference
+                ))
+                mpesa_payment = OwnerMpesaPayment.objects.filter(
+                    booking=booking,
+                    status='paid',
+                ).order_by('-paid_at').first()
+                _notify_caretakers_of_verified_payment(
+                    'managed',
+                    booking,
+                    summary['verified_paid'],
+                    ', '.join(receipt_references) or 'Not provided',
+                    mpesa_payment.phone_number if mpesa_payment else '',
+                    max(item.paid_at for item in verified_payments),
+                    max(item.finance_verified_at for item in verified_payments),
+                    request.user,
+                )
         _record_activity(
             request.user,
             'payment_finance_verified',
@@ -6024,6 +6150,85 @@ def booking_detail(request, booking_id):
     )
 
 
+def _pdf_receipt_response(filename, title, rows):
+    font_directory = os.path.join(os.path.dirname(reportlab.__file__), 'fonts')
+    if 'CampusLiving' not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(
+            TTFont('CampusLiving', os.path.join(font_directory, 'Vera.ttf')),
+        )
+        pdfmetrics.registerFont(
+            TTFont('CampusLiving-Bold', os.path.join(font_directory, 'VeraBd.ttf')),
+        )
+        pdfmetrics.registerFontFamily(
+            'CampusLiving',
+            normal='CampusLiving',
+            bold='CampusLiving-Bold',
+        )
+
+    buffer = BytesIO()
+    document = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        rightMargin=20 * mm,
+        leftMargin=20 * mm,
+        topMargin=22 * mm,
+        bottomMargin=20 * mm,
+        title=title,
+        author='CampusLiving',
+    )
+    styles = getSampleStyleSheet()
+    heading_style = ParagraphStyle(
+        'ReceiptHeading',
+        parent=styles['Title'],
+        fontName='CampusLiving-Bold',
+        fontSize=18,
+        leading=23,
+        alignment=TA_CENTER,
+        textColor=colors.HexColor('#1f4935'),
+        spaceAfter=8 * mm,
+    )
+    label_style = ParagraphStyle(
+        'ReceiptLabel',
+        parent=styles['Normal'],
+        fontName='CampusLiving-Bold',
+        fontSize=9,
+        leading=13,
+        textColor=colors.HexColor('#3f5848'),
+    )
+    value_style = ParagraphStyle(
+        'ReceiptValue',
+        parent=styles['Normal'],
+        fontName='CampusLiving',
+        fontSize=9,
+        leading=13,
+        textColor=colors.HexColor('#26352c'),
+    )
+    table_data = [
+        [
+            Paragraph(escape(str(label)), label_style),
+            Paragraph(escape(str(value)).replace('\n', '<br/>'), value_style),
+        ]
+        for label, value in rows
+    ]
+    table = Table(table_data, colWidths=(43 * mm, 127 * mm), hAlign='LEFT')
+    table.setStyle(TableStyle((
+        ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#eff5ef')),
+        ('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor('#d9e3da')),
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 10),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 10),
+        ('TOPPADDING', (0, 0), (-1, -1), 9),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 9),
+    )))
+    document.build([
+        Paragraph(escape(title), heading_style),
+        table,
+    ])
+    response = HttpResponse(buffer.getvalue(), content_type='application/pdf')
+    response['Content-Disposition'] = f'attachment; filename="{filename}"'
+    return response
+
+
 @require_GET
 def owner_rent_payment_receipt(request, payment_id):
     student_error = _student_required(request)
@@ -6039,26 +6244,124 @@ def owner_rent_payment_receipt(request, payment_id):
         booking__student=request.user,
     )
     booking = payment.booking
-    receipt_number = payment.reference or f'PAY-{payment.pk:06d}'
-    receipt = '\n'.join((
-        'CAMPUSLIVING - HOSTEL ACCOMMODATION PAYMENT RECEIPT',
-        '',
-        f'Receipt number: {receipt_number}',
-        f'Booking reference: {booking.pk}',
-        f'Payment date: {payment.paid_at.isoformat()}',
-        f'Payment type: {payment.get_payment_type_display()}',
-        f'Payment method: {payment.get_method_display()}',
-        f'Amount paid: KES {payment.amount:,.2f}',
-        f'Student: {booking.student.get_username()}',
-        f'Hostel: {booking.bed.room.building.hostel.name}',
-        f'Room / bed: {booking.bed.room.code} / {booking.bed.code}',
-        f'Accommodation: {booking.check_in.isoformat()} to {booking.check_out.isoformat()}',
-    ))
-    response = HttpResponse(receipt, content_type='text/plain; charset=utf-8')
-    response['Content-Disposition'] = (
-        f'attachment; filename="hostel-payment-receipt-{payment.pk}.txt"'
+    return _pdf_receipt_response(
+        f'hostel-payment-receipt-{payment.pk}.pdf',
+        'Hostel Accommodation Payment Receipt',
+        (
+            ('Receipt number', payment.reference or f'PAY-{payment.pk:06d}'),
+            ('Booking reference', booking.pk),
+            ('Payment date', payment.paid_at.isoformat()),
+            ('Payment type', payment.get_payment_type_display()),
+            ('Payment method', payment.get_method_display()),
+            ('Amount paid', f'KES {payment.amount:,.2f}'),
+            ('Student', booking.student.get_username()),
+            ('Hostel', booking.bed.room.building.hostel.name),
+            ('Room / bed', f'{booking.bed.room.code} / {booking.bed.code}'),
+            (
+                'Accommodation',
+                f'{booking.check_in.isoformat()} to {booking.check_out.isoformat()}',
+            ),
+        ),
     )
-    return response
+
+
+@require_GET
+def owner_mpesa_payment_receipt(request, payment_id):
+    student_error = _student_required(request)
+    if student_error:
+        return student_error
+
+    payment = get_object_or_404(
+        OwnerMpesaPayment.objects.select_related(
+            'booking__student',
+            'booking__bed__room__building__hostel',
+        ),
+        pk=payment_id,
+        booking__student=request.user,
+    )
+    if payment.status != 'paid' or not payment.receipt_number:
+        return JsonResponse(
+            {'error': 'A receipt is available after Safaricom confirms the payment.'},
+            status=409,
+        )
+    booking = payment.booking
+    return _pdf_receipt_response(
+        f'mpesa-receipt-{payment.pk}.pdf',
+        'M-Pesa Hostel Payment Receipt',
+        (
+            ('M-Pesa receipt number', payment.receipt_number),
+            ('Booking reference', booking.pk),
+            ('Payment date', payment.paid_at.isoformat() if payment.paid_at else ''),
+            ('Amount paid', f'KES {payment.amount:,.2f}'),
+            ('Phone number', payment.phone_number),
+            ('Student', booking.student.get_username()),
+            ('Hostel', booking.bed.room.building.hostel.name),
+            ('Room / bed', f'{booking.bed.room.code} / {booking.bed.code}'),
+            (
+                'Accommodation',
+                f'{booking.check_in.isoformat()} to {booking.check_out.isoformat()}',
+            ),
+        ),
+    )
+
+
+@require_GET
+def owner_booking_receipt(request, booking_id):
+    student_error = _student_required(request)
+    if student_error:
+        return student_error
+
+    booking = get_object_or_404(
+        OwnerBooking.objects.select_related(
+            'student',
+            'bed__room__building__hostel',
+        ).prefetch_related('rent_payments__refunds'),
+        pk=booking_id,
+        student=request.user,
+    )
+    payments = list(booking.rent_payments.all())
+    amount_paid = (
+        _net_rent_payments(payments, 'rent')
+        + _net_rent_payments(payments, 'deposit')
+    )
+    if (
+        booking.status != 'approved'
+        or booking.initial_amount <= 0
+        or amount_paid < booking.initial_amount
+    ):
+        return JsonResponse(
+            {'error': 'A full booking receipt is available after the initial amount is paid.'},
+            status=409,
+        )
+
+    receipt_rows = [
+        ('Receipt number', f'MANAGED-{booking.pk:06d}'),
+        ('Booking reference', booking.pk),
+        ('Student', booking.student.get_username()),
+        ('Hostel', booking.bed.room.building.hostel.name),
+        ('Room / bed', f'{booking.bed.room.code} / {booking.bed.code}'),
+        (
+            'Accommodation',
+            f'{booking.check_in.isoformat()} to {booking.check_out.isoformat()}',
+        ),
+        ('Initial amount due', f'KES {booking.initial_amount:,.2f}'),
+        ('Amount paid', f'KES {amount_paid:,.2f}'),
+    ]
+    receipt_rows.extend(
+        (
+            f'Payment {index} · {payment.get_payment_type_display()}',
+            (
+                f'{payment.paid_at.isoformat()} · {payment.get_method_display()} · '
+                f'KES {payment.amount:,.2f} · Ref: {payment.reference or "Not provided"}'
+            ),
+        )
+        for index, payment in enumerate(payments, start=1)
+    )
+    return _pdf_receipt_response(
+        f'hostel-booking-receipt-{booking.pk}.pdf',
+        'Hostel Accommodation Payment Receipt',
+        receipt_rows,
+    )
 
 
 @require_GET
@@ -6079,32 +6382,37 @@ def booking_receipt(request, booking_id):
             status=409,
         )
 
-    receipt = '\n'.join(
+    return _pdf_receipt_response(
+        f'hostel-receipt-{booking.pk}.pdf',
+        'Hostel Booking Payment Receipt',
         (
-            'CAMPUSLIVING - HOSTEL BOOKING PAYMENT RECEIPT',
-            '',
-            f'Receipt number: {payment.receipt_number}',
-            f'Booking reference: {booking.pk}',
-            f'Payment date: {payment.paid_at.isoformat() if payment.paid_at else ""}',
-            'Payment method: Safaricom M-Pesa',
-            f'M-Pesa phone: {payment.phone_number}',
-            f'Amount paid: KES {payment.amount:,}',
-            '',
-            f'Student: {booking.guest_name}',
-            f'Email: {booking.guest_email}',
-            f'Hostel: {booking.hostel_name}',
-            f'Room: {booking.room.code if booking.room else ""}',
-            f'Check-in: {booking.check_in.isoformat()}',
-            f'Check-out: {booking.check_out.isoformat()}',
-            f'Guests: {booking.guests}',
-        )
+            ('Receipt number', payment.receipt_number),
+            ('Booking reference', booking.pk),
+            ('Payment date', payment.paid_at.isoformat() if payment.paid_at else ''),
+            ('Payment method', 'Safaricom M-Pesa'),
+            ('M-Pesa phone', payment.phone_number),
+            ('Amount paid', f'KES {payment.amount:,}'),
+            ('Student', booking.guest_name),
+            ('Email', booking.guest_email),
+            ('Hostel', booking.hostel_name),
+            ('Room', booking.room.code if booking.room else ''),
+            ('Check-in', booking.check_in.isoformat()),
+            ('Check-out', booking.check_out.isoformat()),
+            ('Guests', booking.guests),
+        ),
     )
-    response = HttpResponse(receipt, content_type='text/plain; charset=utf-8')
-    response['Content-Disposition'] = f'attachment; filename="hostel-receipt-{booking.pk}.txt"'
-    return response
 
 
-def _notify_caretakers_of_payment(booking_type, booking, payment, receipt_number):
+def _notify_caretakers_of_verified_payment(
+    booking_type,
+    booking,
+    amount,
+    receipt_number,
+    phone_number,
+    paid_at,
+    verified_at,
+    verified_by,
+):
     if booking_type == 'campus':
         hostel_name = booking.hostel_name
         hostel_key = booking.hostel_slug
@@ -6179,20 +6487,25 @@ def _notify_caretakers_of_payment(booking_type, booking, payment, receipt_number
             'special_requests': special_requests,
         },
         'payment': {
-            'amount': str(payment.amount),
+            'amount': str(amount),
             'currency': 'KES',
             'receipt_number': receipt_number,
-            'phone_number': payment.phone_number,
-            'paid_at': payment.paid_at.isoformat() if payment.paid_at else '',
+            'phone_number': phone_number,
+            'paid_at': paid_at.isoformat() if paid_at else '',
+            'finance_verified_at': verified_at.isoformat(),
+            'finance_verified_by': verified_by.get_username(),
         },
     }
 
     for caretaker_id in caretaker_ids:
-        CaretakerNotification.objects.get_or_create(
+        CaretakerNotification.objects.update_or_create(
             caretaker_id=caretaker_id,
             booking_type=booking_type,
             booking_id=booking.pk,
-            defaults={'details': details},
+            defaults={
+                'details': details,
+                'created_at': timezone.now(),
+            },
         )
 
 
@@ -6334,12 +6647,6 @@ def mpesa_callback(request):
                         'paid_at',
                         'updated_at',
                     ))
-                    _notify_caretakers_of_payment(
-                        'managed',
-                        booking,
-                        owner_payment,
-                        receipt_number,
-                    )
                     _record_activity(
                         booking.student,
                         'mpesa_payment_confirmed',
@@ -6433,12 +6740,6 @@ def mpesa_callback(request):
                     payment.booking.user,
                     'mpesa_payment_confirmed',
                     f'M-Pesa payment {payment.pk} was confirmed for booking {payment.booking_id}.',
-                )
-                _notify_caretakers_of_payment(
-                    'campus',
-                    payment.booking,
-                    payment,
-                    payment.receipt_number,
                 )
                 return JsonResponse({'ResultCode': 0, 'ResultDesc': 'Accepted'})
 

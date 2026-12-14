@@ -3,3 +3,4 @@ django-cors-headers==4.9.0
 djangorestframework==3.18.3
 python-dotenv==1.2.4
 requests==2.34.2
+reportlab==5.1.3

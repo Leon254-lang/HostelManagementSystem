@@ -905,6 +905,49 @@ class CheckoutWorkflowApiTests(TestCase):
             content_type='application/json',
         )
 
+    def test_final_booking_receipt_is_available_only_after_full_payment(self):
+        dashboard = self.student_client.get(reverse('student-dashboard')).json()
+        application = dashboard['applications'][0]
+        self.assertEqual(application['payment_balance'], '500.00')
+        self.assertIsNone(application['receipt_url'])
+        receipt_url = reverse('managed-booking-receipt', args=[self.booking.pk])
+        self.assertEqual(self.student_client.get(receipt_url).status_code, 409)
+
+        payment = self.owner_client.post(
+            reverse('owner-rent-payment', args=[self.booking.pk]),
+            data=json.dumps({
+                'amount': '500.00',
+                'payment_type': 'rent',
+                'method': 'cash',
+                'reference': 'FINAL-RENT',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(payment.status_code, 201)
+
+        dashboard = self.student_client.get(reverse('student-dashboard')).json()
+        application = dashboard['applications'][0]
+        self.assertEqual(application['payment_status'], 'paid')
+        self.assertEqual(application['receipt_url'], receipt_url)
+        receipt = self.student_client.get(receipt_url)
+        self.assertEqual(receipt.status_code, 200)
+        self.assertEqual(receipt['Content-Type'], 'application/pdf')
+        self.assertTrue(receipt.content.startswith(b'%PDF-'))
+
+        another_student = get_user_model().objects.create_user(
+            username='anothercheckoutstudent',
+            email='anothercheckoutstudent@example.com',
+            password='Violet-River-82!',
+        )
+        UserProfile.objects.create(
+            user=another_student,
+            role='student',
+            student_verification_status='approved',
+        )
+        other_client = Client()
+        other_client.force_login(another_student)
+        self.assertEqual(other_client.get(receipt_url).status_code, 404)
+
     def test_student_disputes_itemized_checkout_before_offline_settlement_and_bed_release(self):
         dashboard = self.student_client.get(reverse('student-dashboard')).json()
         managed_application = dashboard['applications'][0]
@@ -920,7 +963,8 @@ class CheckoutWorkflowApiTests(TestCase):
             reverse('managed-payment-receipt', args=[self.rent_payment.pk])
         )
         self.assertEqual(receipt.status_code, 200)
-        self.assertIn(b'Amount paid: KES 1,000.00', receipt.content)
+        self.assertEqual(receipt['Content-Type'], 'application/pdf')
+        self.assertTrue(receipt.content.startswith(b'%PDF-'))
 
         request_url = reverse('student-checkout-request', args=[self.booking.pk])
         request_response = self.post_json(self.student_client, request_url, {})
@@ -1425,6 +1469,15 @@ class HostelOwnerPortalApiTests(TestCase):
             content_type='application/json',
         )
         self.assertEqual(decision.status_code, 200)
+        student_dashboard = self.student_client.get(
+            reverse('student-dashboard'),
+        ).json()
+        approved_application = next(
+            item for item in student_dashboard['applications']
+            if item['kind'] == 'managed' and item['id'] == booking_id
+        )
+        self.assertEqual(approved_application['status'], 'approved')
+        self.assertIsNone(approved_application['receipt_url'])
         payment = self.owner_client.post(
             reverse('owner-rent-payment', args=[booking_id]),
             data=json.dumps({
@@ -1787,6 +1840,7 @@ class FinanceOfficerApiTests(TestCase):
             bed=bed,
             check_in=date.today() - timedelta(days=2),
             check_out=date.today() + timedelta(days=28),
+            initial_amount=Decimal('3000.00'),
             status='approved',
         )
         self.rent_payment = OwnerRentPayment.objects.create(
@@ -1870,6 +1924,27 @@ class FinanceOfficerApiTests(TestCase):
         self.assertEqual(dashboard.json()['metrics']['overdue_rent'], '9000.00')
         self.assertTrue(dashboard.json()['rent_balances'][0]['overdue'])
 
+        caretaker = get_user_model().objects.create_user(
+            username='financecaretaker',
+            email='financecaretaker@example.com',
+            password='Violet-River-82!',
+        )
+        UserProfile.objects.create(user=caretaker, role='caretaker')
+        CaretakerHostelAssignment.objects.create(
+            caretaker=caretaker,
+            owner_hostel=self.hostel,
+        )
+        CaretakerHostelAssignment.objects.create(
+            caretaker=caretaker,
+            campus_hostel_slug='hostel-1',
+        )
+        caretaker_client = Client()
+        caretaker_client.force_login(caretaker)
+        self.assertEqual(
+            caretaker_client.get(reverse('caretaker-dashboard')).json()['payment_notifications'],
+            [],
+        )
+
         campus_verify = self.finance_client.post(
             reverse('finance-payment-verify', args=['campus', self.campus_payment.pk]),
         )
@@ -1883,6 +1958,48 @@ class FinanceOfficerApiTests(TestCase):
         self.assertEqual(rent_verify.status_code, 200)
         self.rent_payment.refresh_from_db()
         self.assertEqual(self.rent_payment.finance_verified_by, self.officer)
+
+        caretaker_notifications = caretaker_client.get(
+            reverse('caretaker-dashboard'),
+        ).json()['payment_notifications']
+        self.assertEqual(len(caretaker_notifications), 2)
+        campus_notification = next(
+            item for item in caretaker_notifications
+            if item['booking_type'] == 'campus'
+        )
+        managed_notification = next(
+            item for item in caretaker_notifications
+            if item['booking_type'] == 'managed'
+        )
+        self.assertEqual(
+            campus_notification['payment']['finance_verified_by'],
+            self.officer.username,
+        )
+        self.assertEqual(
+            managed_notification['payment']['receipt_number'],
+            'RENT-12345',
+        )
+        self.assertEqual(
+            managed_notification['payment']['finance_verified_by'],
+            self.officer.username,
+        )
+
+        owner_dashboard = self.owner_client.get(reverse('owner-dashboard')).json()
+        owner_booking = next(
+            item for item in owner_dashboard['bookings']
+            if item['id'] == self.owner_booking.pk
+        )
+        self.assertEqual(
+            owner_booking['payments'][0]['finance_verified_by'],
+            self.officer.username,
+        )
+        admin_dashboard = self.admin_client.get(reverse('admin-dashboard')).json()
+        admin_payment = next(
+            item for item in admin_dashboard['payments']
+            if item['type'] == 'Managed-hostel rent'
+            and item['id'] == self.rent_payment.pk
+        )
+        self.assertEqual(admin_payment['finance_verified_by'], self.officer.username)
 
         statement = self.finance_client.get(reverse('finance-report'))
         self.assertEqual(statement.status_code, 200)
@@ -2067,7 +2184,7 @@ class HostelCaretakerApiTests(TestCase):
             initial_amount='1000.00',
             status='approved',
         )
-        OwnerRentPayment.objects.create(
+        self.managed_payment = OwnerRentPayment.objects.create(
             booking=self.managed_booking,
             amount='1000.00',
             method='cash',
@@ -2188,6 +2305,7 @@ class HostelCaretakerApiTests(TestCase):
         self.assertEqual(campus_payload['booking_reference'], f'CP-{self.campus_booking.pk:06d}')
         self.assertEqual(campus_payload['registration_number'], '')
         self.assertTrue(campus_payload['payment_satisfied'])
+        self.assertFalse(campus_payload['payment_verified'])
         self.assertTrue(campus_payload['bed_usable'])
 
         unassigned = self.client.post(
@@ -2219,6 +2337,19 @@ class HostelCaretakerApiTests(TestCase):
             'rules_acknowledged': True,
             'move_in_date': (date.today() + timedelta(days=1)).isoformat(),
         }
+        waiting_for_verification = self.client.post(
+            attendance_url,
+            data=json.dumps({
+                **checklist,
+                'move_in_date': date.today().isoformat(),
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(waiting_for_verification.status_code, 409)
+        self.assertIn('Finance must verify', waiting_for_verification.json()['error'])
+        self.campus_payment.finance_verified_at = timezone.now()
+        self.campus_payment.save(update_fields=('finance_verified_at',))
+
         invalid_move_in = self.client.post(
             attendance_url,
             data=json.dumps(checklist),
@@ -2281,6 +2412,8 @@ class HostelCaretakerApiTests(TestCase):
         self.assertEqual(owner_hostel['occupied_bed_count'], 0)
         self.assertEqual(owner_hostel['reserved_bed_count'], 1)
 
+        self.managed_payment.finance_verified_at = timezone.now()
+        self.managed_payment.save(update_fields=('finance_verified_at',))
         managed_arrival = self.client.post(
             reverse(
                 'caretaker-booking-attendance',
@@ -2669,29 +2802,25 @@ class MpesaPaymentApiTests(TestCase):
         booking = Booking.objects.get(pk=self.booking_id)
         self.assertEqual(booking.status, 'confirmed')
         self.assertEqual(booking.payment.status, 'paid')
-        notification = CaretakerNotification.objects.get(
+        self.assertFalse(CaretakerNotification.objects.filter(
             caretaker=caretaker,
             booking_type='campus',
             booking_id=self.booking_id,
-        )
-        self.assertEqual(notification.details['student']['name'], 'Payer Student')
-        self.assertEqual(notification.details['student']['registration_number'], 'REG-100')
-        self.assertEqual(notification.details['allocation']['room'], 'K1')
-        self.assertEqual(notification.details['payment']['receipt_number'], 'QWE12345')
+        ).exists())
         caretaker_client = Client()
         caretaker_client.force_login(caretaker)
         caretaker_dashboard = caretaker_client.get(reverse('caretaker-dashboard')).json()
-        self.assertEqual(len(caretaker_dashboard['payment_notifications']), 1)
+        self.assertEqual(len(caretaker_dashboard['payment_notifications']), 0)
         notifications_response = caretaker_client.get(reverse('caretaker-notifications'))
         self.assertEqual(notifications_response.status_code, 200)
-        self.assertEqual(len(notifications_response.json()['payment_notifications']), 1)
+        self.assertEqual(len(notifications_response.json()['payment_notifications']), 0)
         receipt_response = self.client.get(
             reverse('booking-receipt', args=[self.booking_id])
         )
         self.assertEqual(receipt_response.status_code, 200)
         self.assertIn('attachment;', receipt_response['Content-Disposition'])
-        self.assertIn(b'QWE12345', receipt_response.content)
-        self.assertIn(b'Amount paid: KES 6,000', receipt_response.content)
+        self.assertEqual(receipt_response['Content-Type'], 'application/pdf')
+        self.assertTrue(receipt_response.content.startswith(b'%PDF-'))
 
     @patch(
         'Booking.views.initiate_stk_push',
@@ -2853,6 +2982,18 @@ class ManagedBookingMpesaPaymentApiTests(TestCase):
         )
         self.assertEqual(response.status_code, 202)
         self.assertEqual(response.json()['amount'], 8500)
+        pending_attempt = OwnerMpesaPayment.objects.get(booking=self.booking)
+        pending_application = self.client.get(
+            reverse('student-dashboard'),
+        ).json()['applications'][0]
+        self.assertEqual(pending_application['payment_status'], 'pending')
+        self.assertIsNone(pending_application['payment_receipt_url'])
+        self.assertEqual(
+            self.client.get(
+                reverse('managed-mpesa-payment-receipt', args=[pending_attempt.pk]),
+            ).status_code,
+            409,
+        )
         duplicate_response = self.client.post(
             reverse('owner-booking-payment', args=[self.booking.pk]),
             data=json.dumps({'phone_number': '0798765432'}),
@@ -2908,19 +3049,56 @@ class ManagedBookingMpesaPaymentApiTests(TestCase):
                 ('rent', Decimal('6500.00'), 'MPE12345'),
             ],
         )
-        notification = CaretakerNotification.objects.get(
+        student_application = self.client.get(
+            reverse('student-dashboard'),
+        ).json()['applications'][0]
+        self.assertEqual(student_application['payment_status'], 'paid')
+        self.assertIsNotNone(student_application['payment_receipt_url'])
+        mpesa_receipt = self.client.get(
+            reverse('managed-mpesa-payment-receipt', args=[payment.pk]),
+        )
+        self.assertEqual(mpesa_receipt.status_code, 200)
+        self.assertEqual(mpesa_receipt['Content-Type'], 'application/pdf')
+        self.assertTrue(mpesa_receipt.content.startswith(b'%PDF-'))
+        self.assertFalse(CaretakerNotification.objects.filter(
             caretaker=caretaker,
             booking_type='managed',
             booking_id=self.booking.pk,
-        )
-        self.assertEqual(notification.details['student']['name'], 'Managed Student')
-        self.assertEqual(notification.details['allocation']['building'], 'North Wing')
-        self.assertEqual(notification.details['allocation']['room'], 'N1')
-        self.assertEqual(notification.details['allocation']['bed'], 'Bed 1')
+        ).exists())
         caretaker_client = Client()
         caretaker_client.force_login(caretaker)
         caretaker_dashboard = caretaker_client.get(reverse('caretaker-dashboard')).json()
+        self.assertEqual(len(caretaker_dashboard['payment_notifications']), 0)
+        finance_officer = get_user_model().objects.create_user(
+            username='managedfinanceofficer',
+            email='managedfinanceofficer@example.com',
+            password='Violet-River-82!',
+        )
+        UserProfile.objects.create(user=finance_officer, role='finance_officer')
+        finance_client = Client()
+        finance_client.force_login(finance_officer)
+        ledger_payments = list(
+            OwnerRentPayment.objects.filter(booking=self.booking).order_by('payment_type')
+        )
+        self.assertEqual(len(ledger_payments), 2)
+        first_verification = finance_client.post(
+            reverse('finance-payment-verify', args=['owner_rent', ledger_payments[0].pk]),
+        )
+        self.assertEqual(first_verification.status_code, 200)
+        self.assertEqual(
+            caretaker_client.get(reverse('caretaker-dashboard')).json()['payment_notifications'],
+            [],
+        )
+        second_verification = finance_client.post(
+            reverse('finance-payment-verify', args=['owner_rent', ledger_payments[1].pk]),
+        )
+        self.assertEqual(second_verification.status_code, 200)
+        caretaker_dashboard = caretaker_client.get(reverse('caretaker-dashboard')).json()
         self.assertEqual(len(caretaker_dashboard['payment_notifications']), 1)
+        self.assertEqual(
+            caretaker_dashboard['payment_notifications'][0]['payment']['finance_verified_by'],
+            finance_officer.username,
+        )
         dashboard = self.client.get(reverse('student-dashboard')).json()
         managed_application = next(
             item for item in dashboard['applications']

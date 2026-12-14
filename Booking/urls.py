@@ -149,5 +149,15 @@ urlpatterns = [
         views.owner_rent_payment_receipt,
         name='managed-payment-receipt',
     ),
+    path(
+        'students/managed-mpesa-payments/<int:payment_id>/receipt/',
+        views.owner_mpesa_payment_receipt,
+        name='managed-mpesa-payment-receipt',
+    ),
+    path(
+        'students/managed-bookings/<int:booking_id>/receipt/',
+        views.owner_booking_receipt,
+        name='managed-booking-receipt',
+    ),
     path('payments/mpesa/callback/', views.mpesa_callback, name='mpesa-callback'),
 ]
