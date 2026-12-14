@@ -25,6 +25,7 @@ urlpatterns = [
     path('auth/logout/', views.log_out, name='auth-logout'),
     path('students/verification/resubmit/', views.student_verification_resubmit, name='student-verification-resubmit'),
     path('students/dashboard/', views.student_dashboard, name='student-dashboard'),
+    path('students/reports/', views.student_report, name='student-report'),
     path('students/profile/', views.student_profile_update, name='student-profile-update'),
     path(
         'students/bookings/<int:booking_id>/checkout/',
@@ -48,6 +49,7 @@ urlpatterns = [
         name='checkout-request-finalize',
     ),
     path('owner/dashboard/', views.owner_dashboard, name='owner-dashboard'),
+    path('owner/reports/', views.owner_report, name='owner-report'),
     path('admin/dashboard/', views.admin_dashboard, name='admin-dashboard'),
     path('admin/caretakers/', views.admin_create_caretaker, name='admin-caretaker-create'),
     path('admin/finance-officers/', views.admin_create_finance_officer, name='admin-finance-officer-create'),
@@ -63,6 +65,7 @@ urlpatterns = [
         name='admin-maintenance-decision',
     ),
     path('caretaker/dashboard/', views.caretaker_dashboard, name='caretaker-dashboard'),
+    path('caretaker/reports/', views.caretaker_report, name='caretaker-report'),
     path('caretaker/notifications/', views.caretaker_notifications, name='caretaker-notifications'),
     path(
         'caretaker/bookings/<str:booking_type>/<int:booking_id>/attendance/',

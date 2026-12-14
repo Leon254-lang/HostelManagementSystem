@@ -3989,6 +3989,21 @@ def _spreadsheet_safe_cell(value):
     return value
 
 
+def _report_csv(filename, headings):
+    response = HttpResponse(content_type='text/csv; charset=utf-8')
+    response['Content-Disposition'] = f'attachment; filename="{filename}"'
+    writer = csv.writer(response)
+    writer.writerow(headings)
+    return response, writer
+
+
+def _write_report_row(writer, values):
+    writer.writerow([
+        _spreadsheet_safe_cell(value if value is not None else '')
+        for value in values
+    ])
+
+
 @require_GET
 def finance_report(request):
     finance_error = _finance_required(request)
@@ -4251,6 +4266,405 @@ def admin_report(request):
             f'Caretaker: {issue.caretaker.get_username() if issue.caretaker else "Former caretaker"}; '
             f'{issue.description}; Admin note: {issue.admin_note}',
             issue.created_at.isoformat(),
+        ))
+    return response
+
+
+@require_GET
+def student_report(request):
+    if not request.user.is_authenticated:
+        return _auth_required()
+    if _user_role(request.user) != 'student':
+        return JsonResponse({'error': 'A student account is required.'}, status=403)
+
+    response, writer = _report_csv(
+        'student-accommodation-report.csv',
+        (
+            'Record type',
+            'Reference',
+            'Hostel',
+            'Room / bed',
+            'Check-in',
+            'Check-out',
+            'Status',
+            'Amount KES',
+            'Payment method',
+            'Payment reference',
+            'Date',
+            'Details',
+        ),
+    )
+    campus_payments = {
+        payment.booking_id: payment
+        for payment in Payment.objects.filter(
+            booking__user=request.user,
+        ).select_related('booking')
+    }
+    campus_bookings = Booking.objects.filter(
+        user=request.user,
+        managed_booking__isnull=True,
+    ).select_related('room', 'bed').order_by('-created_at')
+    for booking in campus_bookings:
+        payment = campus_payments.get(booking.pk)
+        _write_report_row(writer, (
+            'Campus booking',
+            booking.pk,
+            booking.hostel_name,
+            ' / '.join(filter(None, (
+                booking.room.code if booking.room else '',
+                booking.bed.code if booking.bed else '',
+            ))),
+            booking.check_in.isoformat(),
+            booking.check_out.isoformat(),
+            booking.status,
+            payment.amount if payment else booking.amount_due,
+            'M-Pesa' if payment else '',
+            payment.receipt_number or payment.checkout_request_id if payment else '',
+            (payment.paid_at or payment.created_at).isoformat() if payment else booking.created_at.isoformat(),
+            payment.status if payment else 'No payment record',
+        ))
+
+    managed_bookings = OwnerBooking.objects.filter(
+        student=request.user,
+    ).select_related(
+        'bed__room__building__hostel',
+    ).prefetch_related('rent_payments').order_by('-created_at')
+    for booking in managed_bookings:
+        hostel = booking.bed.room.building.hostel
+        _write_report_row(writer, (
+            'Managed-hostel booking',
+            booking.pk,
+            hostel.name,
+            f'{booking.bed.room.code} / {booking.bed.code}',
+            booking.check_in.isoformat(),
+            booking.check_out.isoformat(),
+            booking.status,
+            booking.initial_amount,
+            '',
+            '',
+            booking.created_at.isoformat(),
+            (
+                f'Rent due: KES {booking.rent_due_amount}; '
+                f'Deposit due: KES {booking.deposit_due_amount}'
+            ),
+        ))
+        for payment in booking.rent_payments.all():
+            _write_report_row(writer, (
+                f'{payment.get_payment_type_display()} payment',
+                booking.pk,
+                hostel.name,
+                f'{booking.bed.room.code} / {booking.bed.code}',
+                booking.check_in.isoformat(),
+                booking.check_out.isoformat(),
+                'recorded',
+                payment.amount,
+                payment.get_method_display(),
+                payment.reference,
+                payment.paid_at.isoformat(),
+                '',
+            ))
+
+    for complaint in Complaint.objects.filter(
+        student=request.user,
+    ).select_related('booking').order_by('-created_at'):
+        _write_report_row(writer, (
+            'Complaint',
+            complaint.pk,
+            complaint.booking.hostel_name if complaint.booking_id else '',
+            '',
+            '',
+            '',
+            complaint.status,
+            '',
+            '',
+            '',
+            complaint.created_at.isoformat(),
+            f'{complaint.subject}: {complaint.description}',
+        ))
+    return response
+
+
+@require_GET
+def owner_report(request):
+    owner_error = _owner_required(request)
+    if owner_error:
+        return owner_error
+
+    response, writer = _report_csv(
+        'hostel-owner-report.csv',
+        (
+            'Record type',
+            'Reference',
+            'Hostel',
+            'Student',
+            'Room / bed',
+            'Check-in',
+            'Check-out',
+            'Status',
+            'Amount KES',
+            'Payment method',
+            'Payment reference',
+            'Date',
+            'Details',
+        ),
+    )
+    hostels = _owner_hostels_for(request.user)
+    for hostel in hostels.order_by('name'):
+        _write_report_row(writer, (
+            'Hostel',
+            hostel.pk,
+            hostel.name,
+            '',
+            '',
+            '',
+            '',
+            hostel.status,
+            hostel.rent_amount,
+            hostel.get_payment_frequency_display(),
+            '',
+            hostel.created_at.isoformat(),
+            f'{hostel.location}; Monthly rent: {hostel.monthly_rent or "Not set"}',
+        ))
+
+    bookings = _owner_bookings_for(request.user).select_related(
+        'student',
+        'bed__room__building__hostel',
+    ).order_by('-created_at')
+    booking_ids = bookings.values_list('pk', flat=True)
+    for booking in bookings:
+        hostel = booking.bed.room.building.hostel
+        _write_report_row(writer, (
+            'Booking',
+            booking.pk,
+            hostel.name,
+            booking.student.get_username(),
+            f'{booking.bed.room.code} / {booking.bed.code}',
+            booking.check_in.isoformat(),
+            booking.check_out.isoformat(),
+            booking.status,
+            booking.initial_amount,
+            '',
+            '',
+            booking.created_at.isoformat(),
+            (
+                f'Rent due: KES {booking.rent_due_amount}; '
+                f'Deposit due: KES {booking.deposit_due_amount}'
+            ),
+        ))
+
+    payments = OwnerRentPayment.objects.filter(
+        booking_id__in=booking_ids,
+    ).select_related(
+        'booking__student',
+        'booking__bed__room__building__hostel',
+    ).order_by('-paid_at')
+    for payment in payments:
+        booking = payment.booking
+        _write_report_row(writer, (
+            f'{payment.get_payment_type_display()} payment',
+            booking.pk,
+            booking.bed.room.building.hostel.name,
+            booking.student.get_username(),
+            f'{booking.bed.room.code} / {booking.bed.code}',
+            booking.check_in.isoformat(),
+            booking.check_out.isoformat(),
+            'recorded',
+            payment.amount,
+            payment.get_method_display(),
+            payment.reference,
+            payment.paid_at.isoformat(),
+            '',
+        ))
+    return response
+
+
+@require_GET
+def caretaker_report(request):
+    caretaker_error = _caretaker_required(request)
+    if caretaker_error:
+        return caretaker_error
+
+    response, writer = _report_csv(
+        'caretaker-operations-report.csv',
+        (
+            'Record type',
+            'Reference',
+            'Hostel',
+            'Student',
+            'Room / bed',
+            'Check-in',
+            'Check-out',
+            'Status',
+            'Amount KES',
+            'Payment method',
+            'Payment reference',
+            'Date',
+            'Details',
+        ),
+    )
+    assignments = CaretakerHostelAssignment.objects.filter(
+        caretaker=request.user,
+    ).select_related('owner_hostel')
+    campus_slugs = list(assignments.filter(
+        campus_hostel_slug__isnull=False,
+    ).values_list('campus_hostel_slug', flat=True))
+    owner_hostel_ids = list(assignments.filter(
+        owner_hostel__isnull=False,
+    ).values_list('owner_hostel_id', flat=True))
+
+    for slug in campus_slugs:
+        hostel = HOSTELS_BY_SLUG[slug]
+        _write_report_row(writer, (
+            'Assigned hostel',
+            slug,
+            hostel['name'],
+            '',
+            '',
+            '',
+            '',
+            'assigned',
+            '',
+            '',
+            '',
+            '',
+            hostel['location'],
+        ))
+    for hostel in OwnerHostel.objects.filter(
+        pk__in=owner_hostel_ids,
+    ).order_by('name'):
+        _write_report_row(writer, (
+            'Assigned hostel',
+            hostel.pk,
+            hostel.name,
+            '',
+            '',
+            '',
+            '',
+            'assigned',
+            '',
+            '',
+            '',
+            '',
+            hostel.location,
+        ))
+
+    campus_bookings = Booking.objects.filter(
+        hostel_slug__in=campus_slugs,
+    ).select_related('user', 'room', 'bed').order_by('-created_at')
+    for booking in campus_bookings:
+        _write_report_row(writer, (
+            'Campus booking',
+            booking.pk,
+            booking.hostel_name,
+            booking.user.get_username() if booking.user else booking.guest_name,
+            ' / '.join(filter(None, (
+                booking.room.code if booking.room else '',
+                booking.bed.code if booking.bed else '',
+            ))),
+            booking.check_in.isoformat(),
+            booking.check_out.isoformat(),
+            booking.status,
+            booking.amount_due,
+            '',
+            '',
+            booking.created_at.isoformat(),
+            booking.special_requests,
+        ))
+
+    managed_bookings = OwnerBooking.objects.filter(
+        bed__room__building__hostel_id__in=owner_hostel_ids,
+    ).select_related(
+        'student',
+        'bed__room__building__hostel',
+    ).order_by('-created_at')
+    managed_booking_ids = managed_bookings.values_list('pk', flat=True)
+    for booking in managed_bookings:
+        _write_report_row(writer, (
+            'Managed-hostel booking',
+            booking.pk,
+            booking.bed.room.building.hostel.name,
+            booking.student.get_username(),
+            f'{booking.bed.room.code} / {booking.bed.code}',
+            booking.check_in.isoformat(),
+            booking.check_out.isoformat(),
+            booking.status,
+            booking.initial_amount,
+            '',
+            '',
+            booking.created_at.isoformat(),
+            booking.special_requests,
+        ))
+
+    campus_payments = Payment.objects.filter(
+        booking__hostel_slug__in=campus_slugs,
+    ).select_related('booking').order_by('-created_at')
+    for payment in campus_payments:
+        _write_report_row(writer, (
+            'Campus payment',
+            payment.booking_id,
+            payment.booking.hostel_name,
+            payment.booking.user.get_username() if payment.booking.user else payment.booking.guest_name,
+            '',
+            payment.booking.check_in.isoformat(),
+            payment.booking.check_out.isoformat(),
+            payment.status,
+            payment.amount,
+            'M-Pesa',
+            payment.receipt_number or payment.checkout_request_id,
+            (payment.paid_at or payment.created_at).isoformat(),
+            payment.result_description,
+        ))
+    for payment in OwnerRentPayment.objects.filter(
+        booking_id__in=managed_booking_ids,
+    ).select_related(
+        'booking__student',
+        'booking__bed__room__building__hostel',
+    ).order_by('-paid_at'):
+        booking = payment.booking
+        _write_report_row(writer, (
+            f'Managed-hostel {payment.get_payment_type_display()} payment',
+            booking.pk,
+            booking.bed.room.building.hostel.name,
+            booking.student.get_username(),
+            f'{booking.bed.room.code} / {booking.bed.code}',
+            booking.check_in.isoformat(),
+            booking.check_out.isoformat(),
+            'recorded',
+            payment.amount,
+            payment.get_method_display(),
+            payment.reference,
+            payment.paid_at.isoformat(),
+            '',
+        ))
+
+    issues = MaintenanceIssue.objects.filter(
+        Q(owner_hostel_id__in=owner_hostel_ids)
+        | Q(campus_hostel_slug__in=campus_slugs),
+    ).select_related('owner_hostel', 'caretaker').order_by('-created_at')
+    for issue in issues:
+        hostel_name = (
+            issue.owner_hostel.name
+            if issue.owner_hostel_id
+            else HOSTELS_BY_SLUG[issue.campus_hostel_slug]['name']
+        )
+        _write_report_row(writer, (
+            'Maintenance issue',
+            issue.pk,
+            hostel_name,
+            '',
+            issue.room_or_area,
+            '',
+            '',
+            issue.status,
+            '',
+            '',
+            '',
+            issue.created_at.isoformat(),
+            (
+                f'{issue.subject}: {issue.description}; '
+                f'Reported by: {issue.caretaker.get_username() if issue.caretaker else "Former caretaker"}; '
+                f'Admin note: {issue.admin_note}'
+            ),
         ))
     return response
 

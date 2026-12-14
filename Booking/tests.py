@@ -762,6 +762,43 @@ class StudentDashboardApiTests(TestCase):
         self.assertEqual(dashboard['complaints'][0]['id'], complaint.pk)
         self.assertEqual(dashboard['complaints'][0]['description'], 'The desk lamp is not working.')
 
+    def test_student_report_is_available_before_verification_and_only_contains_own_data(self):
+        student = get_user_model().objects.create_user(
+            username='reportstudent',
+            email='reportstudent@example.com',
+            password='Violet-River-82!',
+        )
+        UserProfile.objects.create(
+            user=student,
+            role='student',
+            student_verification_status='pending',
+        )
+        other_student = get_user_model().objects.create_user(
+            username='otherreportstudent',
+            email='otherreportstudent@example.com',
+            password='Violet-River-82!',
+        )
+        Complaint.objects.create(
+            student=student,
+            subject='My report complaint',
+            description='A complaint belonging to this student.',
+        )
+        Complaint.objects.create(
+            student=other_student,
+            subject='Another student complaint',
+            description='This must not appear in the report.',
+        )
+        client = Client()
+        client.force_login(student)
+
+        response = client.get(reverse('student-report'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response['Content-Type'].startswith('text/csv'))
+        report = response.content.decode()
+        self.assertIn('My report complaint', report)
+        self.assertNotIn('Another student complaint', report)
+
     def test_student_can_update_editable_profile_settings(self):
         student = get_user_model().objects.create_user(
             username='profileeditor',
@@ -1003,6 +1040,90 @@ class HostelOwnerPortalApiTests(TestCase):
         )
         self.student_client = Client()
         self.student_client.force_login(self.student)
+
+    def test_seeded_owner_report_includes_authorized_hostels_and_students_are_denied(self):
+        other_owner = get_user_model().objects.create_user(
+            username='reportotherowner',
+            email='reportotherowner@example.com',
+            password='Violet-River-82!',
+        )
+        own_hostel = OwnerHostel.objects.create(
+            owner=self.owner,
+            name='Scoped Owner Residence',
+            slug='scoped-owner-residence',
+            location='Nairobi',
+            rent_amount='12000.00',
+            payment_terms='KES 12,000 monthly',
+        )
+        OwnerHostel.objects.create(
+            owner=other_owner,
+            name='Private Other Residence',
+            slug='private-other-residence',
+            location='Nairobi',
+            rent_amount='15000.00',
+            payment_terms='KES 15,000 monthly',
+        )
+        own_student = get_user_model().objects.create_user(
+            username='ownreporttenant',
+            email='ownreporttenant@example.com',
+            password='Violet-River-82!',
+        )
+        other_student = get_user_model().objects.create_user(
+            username='otherreporttenant',
+            email='otherreporttenant@example.com',
+            password='Violet-River-82!',
+        )
+        own_building = OwnerBuilding.objects.create(
+            hostel=own_hostel,
+            name='Own Wing',
+        )
+        own_room = OwnerRoom.objects.create(building=own_building, code='OWN-1')
+        own_bed = OwnerBed.objects.create(room=own_room, code='OWN-A')
+        other_hostel = OwnerHostel.objects.get(slug='private-other-residence')
+        other_building = OwnerBuilding.objects.create(
+            hostel=other_hostel,
+            name='Other Wing',
+        )
+        other_room = OwnerRoom.objects.create(building=other_building, code='OTHER-1')
+        other_bed = OwnerBed.objects.create(room=other_room, code='OTHER-A')
+        own_booking = OwnerBooking.objects.create(
+            student=own_student,
+            bed=own_bed,
+            check_in=date.today(),
+            check_out=date.today() + timedelta(days=30),
+            initial_amount=Decimal('12000.00'),
+            status='approved',
+        )
+        other_booking = OwnerBooking.objects.create(
+            student=other_student,
+            bed=other_bed,
+            check_in=date.today(),
+            check_out=date.today() + timedelta(days=30),
+            initial_amount=Decimal('15000.00'),
+            status='approved',
+        )
+        OwnerRentPayment.objects.create(
+            booking=own_booking,
+            amount=Decimal('12000.00'),
+            method='cash',
+            reference='OWN-REPORT-PAYMENT',
+        )
+        OwnerRentPayment.objects.create(
+            booking=other_booking,
+            amount=Decimal('15000.00'),
+            method='cash',
+            reference='OTHER-REPORT-PAYMENT',
+        )
+        response = self.owner_client.get(reverse('owner-report'))
+
+        self.assertEqual(response.status_code, 200)
+        report = response.content.decode()
+        self.assertIn(own_hostel.name, report)
+        self.assertIn('Private Other Residence', report)
+        self.assertIn('OWN-REPORT-PAYMENT', report)
+        self.assertIn('otherreporttenant', report)
+        self.assertIn('OTHER-REPORT-PAYMENT', report)
+        self.assertEqual(self.student_client.get(reverse('owner-report')).status_code, 403)
 
     def test_seeded_owner_dashboard_and_actions_cover_hostels_owned_by_others(self):
         other_owner = get_user_model().objects.create_user(
@@ -2022,6 +2143,21 @@ class HostelCaretakerApiTests(TestCase):
         )
         self.assertEqual(response.status_code, 201)
         return response.json()
+
+    def test_caretaker_report_contains_only_assigned_hostels(self):
+        self.create_caretaker()
+        caretaker = get_user_model().objects.get(username='northcaretaker')
+        client = Client()
+        client.force_login(caretaker)
+
+        response = client.get(reverse('caretaker-report'))
+
+        self.assertEqual(response.status_code, 200)
+        report = response.content.decode()
+        self.assertIn('Caretaker Residence', report)
+        self.assertIn('KILIMANJARO', report)
+        self.assertNotIn('KENDRICK', report)
+        self.assertNotIn('Another Student', report)
 
     def test_assigned_caretaker_cannot_bypass_managed_checkout_finalization(self):
         self.create_caretaker()
