@@ -37,8 +37,13 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 from .models import (
     Booking,
     CampusBed,
+    CaretakerAnnouncement,
     CaretakerHostelAssignment,
+    CaretakerIncidentReport,
+    CaretakerInventoryItem,
     CaretakerNotification,
+    CaretakerRoomInspection,
+    CaretakerVisitorLog,
     CheckoutLineItem,
     CheckoutRequest,
     Complaint,
@@ -944,6 +949,10 @@ def _owner_booking_payload(booking):
             booking.arrival_confirmed_at.isoformat()
             if booking.arrival_confirmed_at else None
         ),
+        'student_check_in_requested_at': (
+            booking.student_check_in_requested_at.isoformat()
+            if booking.student_check_in_requested_at else None
+        ),
         'departure_recorded_at': (
             booking.departure_recorded_at.isoformat()
             if booking.departure_recorded_at else None
@@ -1522,6 +1531,56 @@ def finalize_checkout(request, checkout_id):
     return JsonResponse({'checkout': _checkout_payload(checkout)})
 
 
+@require_POST
+def student_check_in_request(request, booking_type, booking_id):
+    student_error = _student_required(request)
+    if student_error:
+        return student_error
+
+    if booking_type not in ('campus', 'managed'):
+        return JsonResponse({'error': 'Choose a valid booking type.'}, status=400)
+
+    if booking_type == 'campus':
+        booking = get_object_or_404(
+            Booking.objects.filter(
+                user=request.user,
+                status='confirmed',
+                departure_recorded_at__isnull=True,
+            ),
+            pk=booking_id,
+        )
+    else:
+        booking = get_object_or_404(
+            OwnerBooking.objects.filter(
+                student=request.user,
+                status='approved',
+                departure_recorded_at__isnull=True,
+            ),
+            pk=booking_id,
+        )
+
+    today = timezone.localdate()
+    if today < booking.check_in or today >= booking.check_out:
+        return JsonResponse({
+            'error': 'Check-in requests can only be submitted during the booked stay.',
+        }, status=409)
+    if booking.arrival_confirmed_at:
+        return JsonResponse({'error': 'Your check-in has already been verified.'}, status=409)
+
+    if not booking.student_check_in_requested_at:
+        booking.student_check_in_requested_at = timezone.now()
+        booking.save(update_fields=('student_check_in_requested_at',))
+    _record_activity(
+        request.user,
+        'student_check_in_requested',
+        f'{request.user.get_username()} requested check-in verification for '
+        f'{booking_type} booking {booking.pk}.',
+    )
+    return JsonResponse({
+        'student_check_in_requested_at': booking.student_check_in_requested_at.isoformat(),
+    })
+
+
 @require_GET
 def student_dashboard(request):
     student_error = _student_required(request)
@@ -1612,6 +1671,10 @@ def student_dashboard(request):
                 booking.arrival_confirmed_at.isoformat()
                 if booking.arrival_confirmed_at else None
             ),
+            'student_check_in_requested_at': (
+                booking.student_check_in_requested_at.isoformat()
+                if booking.student_check_in_requested_at else None
+            ),
             'departure_recorded_at': (
                 booking.departure_recorded_at.isoformat()
                 if booking.departure_recorded_at else None
@@ -1671,6 +1734,18 @@ def student_dashboard(request):
             'status': booking.status,
             'status_label': booking.get_status_display(),
             'payment_status': payment.status if payment else 'not started',
+            'arrival_confirmed_at': (
+                booking.arrival_confirmed_at.isoformat()
+                if booking.arrival_confirmed_at else None
+            ),
+            'student_check_in_requested_at': (
+                booking.student_check_in_requested_at.isoformat()
+                if booking.student_check_in_requested_at else None
+            ),
+            'departure_recorded_at': (
+                booking.departure_recorded_at.isoformat()
+                if booking.departure_recorded_at else None
+            ),
             'amount': str(amount),
             'rent_due': str(amount),
             'rent_paid': str(payment.amount if payment and payment.status == 'paid' else 0),
@@ -1701,6 +1776,26 @@ def student_dashboard(request):
 
     applications.sort(key=lambda application: application['created_at'], reverse=True)
     profile = UserProfile.objects.filter(user=request.user).first()
+    today = timezone.localdate()
+    active_campus_hostels = campus_bookings.filter(
+        status='confirmed',
+        check_out__gte=today,
+        departure_recorded_at__isnull=True,
+    ).values_list('hostel_slug', flat=True)
+    active_managed_hostels = managed_bookings.filter(
+        status='approved',
+        check_out__gte=today,
+        departure_recorded_at__isnull=True,
+    ).values_list('bed__room__building__hostel_id', flat=True)
+    announcements = CaretakerAnnouncement.objects.filter(
+        Q(campus_hostel_slug__in=active_campus_hostels)
+        | Q(owner_hostel_id__in=active_managed_hostels),
+        published_at__lte=timezone.now(),
+    ).filter(
+        Q(expires_on__isnull=True) | Q(expires_on__gte=today),
+    ).select_related('owner_hostel', 'caretaker').order_by(
+        '-published_at',
+    )[:30]
     return JsonResponse({
         'profile': {
             'username': request.user.get_username(),
@@ -1715,6 +1810,23 @@ def student_dashboard(request):
             ),
         },
         'applications': applications,
+        'announcements': [{
+            'id': announcement.pk,
+            'title': announcement.title,
+            'message': announcement.message,
+            'hostel': announcement.owner_hostel.name if announcement.owner_hostel else HOSTELS_BY_SLUG[
+                announcement.campus_hostel_slug
+            ]['name'],
+            'published_at': announcement.published_at.isoformat(),
+            'expires_on': (
+                announcement.expires_on.isoformat()
+                if announcement.expires_on else None
+            ),
+            'caretaker': (
+                announcement.caretaker.get_username()
+                if announcement.caretaker else 'Former caretaker'
+            ),
+        } for announcement in announcements],
         'complaints': [{
             'id': complaint.pk,
             'subject': complaint.subject,
@@ -2440,6 +2552,11 @@ def admin_dashboard(request):
         'caretaker',
         'owner_hostel',
     ).all()
+    incident_reports = CaretakerIncidentReport.objects.select_related(
+        'caretaker',
+        'owner_hostel',
+        'reviewed_by',
+    ).all()
     campus_payments = {
         payment['booking_id']: payment
         for payment in Payment.objects.values('booking_id', 'status', 'amount')
@@ -2733,6 +2850,31 @@ def admin_dashboard(request):
             'admin_note': issue.admin_note,
             'created_at': issue.created_at.isoformat(),
         } for issue in maintenance_issues],
+        'incident_reports': [{
+            'id': report.pk,
+            'caretaker': (
+                report.caretaker.get_username()
+                if report.caretaker else 'Former caretaker'
+            ),
+            'hostel': report.owner_hostel.name if report.owner_hostel else HOSTELS_BY_SLUG[
+                report.campus_hostel_slug
+            ]['name'],
+            'category': report.get_category_display(),
+            'severity': report.get_severity_display(),
+            'subject': report.subject,
+            'description': report.description,
+            'status': report.status,
+            'admin_note': report.admin_note,
+            'reviewed_by': (
+                report.reviewed_by.get_username()
+                if report.reviewed_by else ''
+            ),
+            'created_at': report.created_at.isoformat(),
+            'reviewed_at': (
+                report.reviewed_at.isoformat()
+                if report.reviewed_at else None
+            ),
+        } for report in incident_reports],
         'bookings': bookings,
         'payments': payments,
         'refundable_payments': refundable_payments,
@@ -3077,6 +3219,10 @@ def _caretaker_booking_payload(booking, booking_type, hostel, hostel_key, room, 
             booking.arrival_confirmed_at.isoformat()
             if booking.arrival_confirmed_at else None
         ),
+        'student_check_in_requested_at': (
+            booking.student_check_in_requested_at.isoformat()
+            if booking.student_check_in_requested_at else None
+        ),
         'departure_recorded_at': (
             booking.departure_recorded_at.isoformat()
             if booking.departure_recorded_at else None
@@ -3116,6 +3262,58 @@ def _caretaker_payment_notifications(caretaker):
     if (
         (notification.details or {}).get('payment', {}).get('finance_verified_at')
     )][:50]
+
+
+def _caretaker_hostel_scope(caretaker):
+    assignments = CaretakerHostelAssignment.objects.filter(caretaker=caretaker)
+    owner_hostels = assignments.filter(
+        owner_hostel__isnull=False,
+    ).values_list('owner_hostel_id', flat=True)
+    campus_slugs = assignments.filter(
+        campus_hostel_slug__isnull=False,
+    ).values_list('campus_hostel_slug', flat=True)
+    return Q(owner_hostel_id__in=owner_hostels) | Q(
+        campus_hostel_slug__in=campus_slugs,
+    )
+
+
+def _caretaker_hostel_fields_for_payload(caretaker, payload):
+    assignments = CaretakerHostelAssignment.objects.filter(caretaker=caretaker)
+    kind = payload.get('kind')
+    if kind == 'campus':
+        slug = payload.get('slug')
+        if not isinstance(slug, str) or slug not in HOSTELS_BY_SLUG:
+            return None, JsonResponse({'error': 'Choose a valid campus hostel.'}, status=400)
+        if not assignments.filter(campus_hostel_slug=slug).exists():
+            return None, JsonResponse({'error': 'You are not assigned to that campus hostel.'}, status=403)
+        return {
+            'owner_hostel': None,
+            'campus_hostel_slug': slug,
+        }, None
+
+    if kind == 'managed':
+        try:
+            hostel_id = int(payload.get('id'))
+        except (TypeError, ValueError):
+            return None, JsonResponse({'error': 'Choose a valid owner-managed hostel.'}, status=400)
+        assignment = assignments.filter(
+            owner_hostel_id=hostel_id,
+            owner_hostel__status='approved',
+        ).select_related('owner_hostel').first()
+        if assignment is None:
+            return None, JsonResponse({'error': 'You are not assigned to that approved hostel.'}, status=403)
+        return {
+            'owner_hostel': assignment.owner_hostel,
+            'campus_hostel_slug': None,
+        }, None
+
+    return None, JsonResponse({'error': 'Choose a valid hostel type.'}, status=400)
+
+
+def _caretaker_operation_hostel_name(record):
+    return record.owner_hostel.name if record.owner_hostel else HOSTELS_BY_SLUG[
+        record.campus_hostel_slug
+    ]['name']
 
 
 @require_GET
@@ -3228,6 +3426,28 @@ def caretaker_dashboard(request):
         ))
 
     bookings.sort(key=lambda item: (item['check_in'], item['id']))
+    operation_scope = (
+        Q(owner_hostel_id__in=owner_hostels)
+        | Q(campus_hostel_slug__in=campus_slugs)
+    )
+    visitor_logs = CaretakerVisitorLog.objects.filter(
+        operation_scope,
+    ).select_related('owner_hostel').order_by('-arrived_at')[:50]
+    incident_reports = CaretakerIncidentReport.objects.filter(
+        operation_scope,
+    ).select_related('owner_hostel', 'caretaker').order_by('-created_at')[:50]
+    inspections = CaretakerRoomInspection.objects.filter(
+        operation_scope,
+    ).select_related('owner_hostel', 'caretaker').order_by(
+        '-inspection_date',
+        '-created_at',
+    )[:50]
+    inventory_items = CaretakerInventoryItem.objects.filter(
+        operation_scope,
+    ).select_related('owner_hostel', 'caretaker').order_by('name')[:200]
+    announcements = CaretakerAnnouncement.objects.filter(
+        operation_scope,
+    ).select_related('owner_hostel', 'caretaker').order_by('-published_at')[:50]
     issues = MaintenanceIssue.objects.filter(caretaker=request.user).select_related(
         'owner_hostel',
     )
@@ -3235,6 +3455,60 @@ def caretaker_dashboard(request):
         'hostels': list(hostel_cards.values()),
         'bookings': bookings,
         'payment_notifications': _caretaker_payment_notifications(request.user),
+        'visitor_logs': [{
+            'id': visitor.pk,
+            'hostel': _caretaker_operation_hostel_name(visitor),
+            'visitor_name': visitor.visitor_name,
+            'resident_name': visitor.resident_name,
+            'purpose': visitor.purpose,
+            'arrived_at': visitor.arrived_at.isoformat(),
+            'departed_at': visitor.departed_at.isoformat() if visitor.departed_at else None,
+        } for visitor in visitor_logs],
+        'incident_reports': [{
+            'id': report.pk,
+            'hostel': _caretaker_operation_hostel_name(report),
+            'category': report.get_category_display(),
+            'severity': report.get_severity_display(),
+            'subject': report.subject,
+            'description': report.description,
+            'status': report.status,
+            'admin_note': report.admin_note,
+            'created_at': report.created_at.isoformat(),
+        } for report in incident_reports],
+        'inspections': [{
+            'id': inspection.pk,
+            'hostel': _caretaker_operation_hostel_name(inspection),
+            'inspection_date': inspection.inspection_date.isoformat(),
+            'checklist': inspection.checklist,
+            'findings': inspection.findings,
+            'result': inspection.result,
+            'caretaker': (
+                inspection.caretaker.get_username()
+                if inspection.caretaker else 'Former caretaker'
+            ),
+            'created_at': inspection.created_at.isoformat(),
+        } for inspection in inspections],
+        'inventory_items': [{
+            'id': item.pk,
+            'hostel': _caretaker_operation_hostel_name(item),
+            'name': item.name,
+            'quantity': item.quantity,
+            'condition': item.condition,
+            'location': item.location,
+            'notes': item.notes,
+            'updated_at': item.updated_at.isoformat(),
+        } for item in inventory_items],
+        'announcements': [{
+            'id': announcement.pk,
+            'hostel': _caretaker_operation_hostel_name(announcement),
+            'title': announcement.title,
+            'message': announcement.message,
+            'published_at': announcement.published_at.isoformat(),
+            'expires_on': (
+                announcement.expires_on.isoformat()
+                if announcement.expires_on else None
+            ),
+        } for announcement in announcements],
         'maintenance_issues': [{
             'id': issue.pk,
             'hostel': issue.owner_hostel.name if issue.owner_hostel else HOSTELS_BY_SLUG[
@@ -3415,6 +3689,368 @@ def caretaker_booking_attendance(request, booking_type, booking_id):
                 if booking.move_in_date else None
             ),
         })
+
+
+@require_POST
+def caretaker_visitor_create(request):
+    caretaker_error = _caretaker_required(request)
+    if caretaker_error:
+        return caretaker_error
+    payload = _read_json_object(request)
+    if payload is None:
+        return JsonResponse({'error': 'Request body must be a JSON object.'}, status=400)
+    hostel_fields, error = _caretaker_hostel_fields_for_payload(request.user, payload)
+    if error:
+        return error
+
+    visitor_name = payload.get('visitor_name')
+    resident_name = payload.get('resident_name')
+    purpose = payload.get('purpose')
+    if (
+        not isinstance(visitor_name, str)
+        or not visitor_name.strip()
+        or len(visitor_name.strip()) > 120
+        or not isinstance(resident_name, str)
+        or not resident_name.strip()
+        or len(resident_name.strip()) > 180
+        or not isinstance(purpose, str)
+        or not purpose.strip()
+        or len(purpose.strip()) > 500
+    ):
+        return JsonResponse({
+            'error': 'Enter the visitor name, resident name, and visit purpose within the allowed lengths.',
+        }, status=400)
+
+    visitor = CaretakerVisitorLog.objects.create(
+        caretaker=request.user,
+        visitor_name=visitor_name.strip(),
+        resident_name=resident_name.strip(),
+        purpose=purpose.strip(),
+        **hostel_fields,
+    )
+    _record_activity(
+        request.user,
+        'visitor_registered',
+        f'{request.user.get_username()} registered visitor log {visitor.pk}.',
+    )
+    return JsonResponse({
+        'id': visitor.pk,
+        'arrived_at': visitor.arrived_at.isoformat(),
+    }, status=201)
+
+
+@require_POST
+def caretaker_visitor_checkout(request, visitor_id):
+    caretaker_error = _caretaker_required(request)
+    if caretaker_error:
+        return caretaker_error
+    visitor = get_object_or_404(
+        CaretakerVisitorLog.objects.filter(_caretaker_hostel_scope(request.user)),
+        pk=visitor_id,
+    )
+    if visitor.departed_at:
+        return JsonResponse({'error': 'This visitor has already been checked out.'}, status=409)
+    visitor.departed_at = timezone.now()
+    visitor.departed_by = request.user
+    visitor.save(update_fields=('departed_at', 'departed_by', 'updated_at'))
+    _record_activity(
+        request.user,
+        'visitor_checked_out',
+        f'{request.user.get_username()} checked out visitor log {visitor.pk}.',
+    )
+    return JsonResponse({
+        'id': visitor.pk,
+        'departed_at': visitor.departed_at.isoformat(),
+    })
+
+
+@require_POST
+def caretaker_incident_create(request):
+    caretaker_error = _caretaker_required(request)
+    if caretaker_error:
+        return caretaker_error
+    payload = _read_json_object(request)
+    if payload is None:
+        return JsonResponse({'error': 'Request body must be a JSON object.'}, status=400)
+    hostel_fields, error = _caretaker_hostel_fields_for_payload(request.user, payload)
+    if error:
+        return error
+
+    category = payload.get('category')
+    severity = payload.get('severity')
+    subject = payload.get('subject')
+    description = payload.get('description')
+    if (
+        not isinstance(category, str)
+        or category not in dict(CaretakerIncidentReport.CATEGORY_CHOICES)
+        or not isinstance(severity, str)
+        or severity not in dict(CaretakerIncidentReport.SEVERITY_CHOICES)
+        or not isinstance(subject, str)
+        or not subject.strip()
+        or len(subject.strip()) > 180
+        or not isinstance(description, str)
+        or not description.strip()
+        or len(description.strip()) > 5000
+    ):
+        return JsonResponse({'error': 'Provide a valid incident category, severity, subject, and description.'}, status=400)
+
+    incident = CaretakerIncidentReport.objects.create(
+        caretaker=request.user,
+        category=category,
+        severity=severity,
+        subject=subject.strip(),
+        description=description.strip(),
+        **hostel_fields,
+    )
+    _record_activity(
+        request.user,
+        'incident_reported',
+        f'{request.user.get_username()} reported incident {incident.pk}.',
+    )
+    return JsonResponse({'id': incident.pk, 'status': incident.status}, status=201)
+
+
+@require_POST
+def caretaker_room_inspection_create(request):
+    caretaker_error = _caretaker_required(request)
+    if caretaker_error:
+        return caretaker_error
+    payload = _read_json_object(request)
+    if payload is None:
+        return JsonResponse({'error': 'Request body must be a JSON object.'}, status=400)
+    hostel_fields, error = _caretaker_hostel_fields_for_payload(request.user, payload)
+    if error:
+        return error
+
+    inspection_checklist = {
+        'rooms_clean',
+        'bathrooms_clean',
+        'common_areas_clean',
+        'safety_equipment_present',
+    }
+    checklist = payload.get('checklist')
+    if (
+        not isinstance(checklist, dict)
+        or set(checklist) != inspection_checklist
+        or any(type(value) is not bool for value in checklist.values())
+    ):
+        return JsonResponse({'error': 'Complete each room-inspection checklist item.'}, status=400)
+    findings = payload.get('findings', '')
+    inspection_date = payload.get('inspection_date')
+    if not isinstance(findings, str) or len(findings) > 5000:
+        return JsonResponse({'error': 'Inspection findings must be 5,000 characters or fewer.'}, status=400)
+    if inspection_date:
+        try:
+            inspection_date = (
+                parse_date(inspection_date)
+                if isinstance(inspection_date, str)
+                else None
+            )
+        except ValueError:
+            inspection_date = None
+        if inspection_date is None or inspection_date > timezone.localdate():
+            return JsonResponse({'error': 'Enter a valid inspection date that is not in the future.'}, status=400)
+    else:
+        inspection_date = timezone.localdate()
+
+    result = 'passed' if all(checklist.values()) else 'attention_required'
+    inspection = CaretakerRoomInspection.objects.create(
+        caretaker=request.user,
+        checklist=checklist,
+        findings=findings.strip(),
+        inspection_date=inspection_date,
+        result=result,
+        **hostel_fields,
+    )
+    _record_activity(
+        request.user,
+        'room_inspection_completed',
+        f'{request.user.get_username()} completed room inspection {inspection.pk}.',
+    )
+    return JsonResponse({
+        'id': inspection.pk,
+        'result': inspection.result,
+    }, status=201)
+
+
+def _caretaker_inventory_values(payload):
+    name = payload.get('name')
+    quantity = payload.get('quantity')
+    condition = payload.get('condition')
+    location = payload.get('location', '')
+    notes = payload.get('notes', '')
+    try:
+        quantity_text = str(quantity).strip()
+        parsed_quantity = int(quantity_text) if quantity_text.isdecimal() else None
+    except (TypeError, ValueError):
+        parsed_quantity = None
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or len(name.strip()) > 160
+        or parsed_quantity is None
+        or parsed_quantity > 100000
+        or not isinstance(condition, str)
+        or condition not in dict(CaretakerInventoryItem.CONDITION_CHOICES)
+        or not isinstance(location, str)
+        or len(location) > 120
+        or not isinstance(notes, str)
+        or len(notes) > 2000
+    ):
+        return None, JsonResponse({'error': 'Provide a valid item name, quantity, condition, location, and notes.'}, status=400)
+    return {
+        'name': name.strip(),
+        'quantity': parsed_quantity,
+        'condition': condition,
+        'location': location.strip(),
+        'notes': notes.strip(),
+    }, None
+
+
+@require_POST
+def caretaker_inventory_create(request):
+    caretaker_error = _caretaker_required(request)
+    if caretaker_error:
+        return caretaker_error
+    payload = _read_json_object(request)
+    if payload is None:
+        return JsonResponse({'error': 'Request body must be a JSON object.'}, status=400)
+    hostel_fields, error = _caretaker_hostel_fields_for_payload(request.user, payload)
+    if error:
+        return error
+    item_fields, error = _caretaker_inventory_values(payload)
+    if error:
+        return error
+
+    item = CaretakerInventoryItem.objects.create(
+        caretaker=request.user,
+        updated_by=request.user,
+        **hostel_fields,
+        **item_fields,
+    )
+    _record_activity(
+        request.user,
+        'inventory_item_added',
+        f'{request.user.get_username()} added hostel inventory item {item.pk}.',
+    )
+    return JsonResponse({'id': item.pk}, status=201)
+
+
+@require_POST
+def caretaker_inventory_update(request, item_id):
+    caretaker_error = _caretaker_required(request)
+    if caretaker_error:
+        return caretaker_error
+    item = get_object_or_404(
+        CaretakerInventoryItem.objects.filter(_caretaker_hostel_scope(request.user)),
+        pk=item_id,
+    )
+    payload = _read_json_object(request)
+    if payload is None:
+        return JsonResponse({'error': 'Request body must be a JSON object.'}, status=400)
+    item_fields, error = _caretaker_inventory_values(payload)
+    if error:
+        return error
+    for field, value in item_fields.items():
+        setattr(item, field, value)
+    item.updated_by = request.user
+    item.save(update_fields=(*item_fields.keys(), 'updated_by', 'updated_at'))
+    _record_activity(
+        request.user,
+        'inventory_item_updated',
+        f'{request.user.get_username()} updated hostel inventory item {item.pk}.',
+    )
+    return JsonResponse({'id': item.pk, 'updated_at': item.updated_at.isoformat()})
+
+
+@require_POST
+def caretaker_announcement_create(request):
+    caretaker_error = _caretaker_required(request)
+    if caretaker_error:
+        return caretaker_error
+    payload = _read_json_object(request)
+    if payload is None:
+        return JsonResponse({'error': 'Request body must be a JSON object.'}, status=400)
+    hostel_fields, error = _caretaker_hostel_fields_for_payload(request.user, payload)
+    if error:
+        return error
+    title = payload.get('title')
+    message = payload.get('message')
+    expires_on = payload.get('expires_on')
+    if (
+        not isinstance(title, str)
+        or not title.strip()
+        or len(title.strip()) > 160
+        or not isinstance(message, str)
+        or not message.strip()
+        or len(message.strip()) > 5000
+    ):
+        return JsonResponse({'error': 'Enter an announcement title and message within the allowed lengths.'}, status=400)
+    if expires_on in ('', None):
+        expires_on = None
+    elif isinstance(expires_on, str):
+        try:
+            expires_on = parse_date(expires_on)
+        except ValueError:
+            expires_on = None
+        if expires_on is None or expires_on < timezone.localdate():
+            return JsonResponse({'error': 'Enter a valid expiration date that is today or later.'}, status=400)
+    else:
+        return JsonResponse({'error': 'Enter a valid expiration date.'}, status=400)
+
+    announcement = CaretakerAnnouncement.objects.create(
+        caretaker=request.user,
+        title=title.strip(),
+        message=message.strip(),
+        expires_on=expires_on,
+        **hostel_fields,
+    )
+    _record_activity(
+        request.user,
+        'announcement_published',
+        f'{request.user.get_username()} published hostel announcement {announcement.pk}.',
+    )
+    return JsonResponse({'id': announcement.pk}, status=201)
+
+
+@require_POST
+def admin_incident_decision(request, incident_id):
+    admin_error = _admin_required(request)
+    if admin_error:
+        return admin_error
+    payload = _read_json_object(request)
+    status = payload.get('status') if payload else None
+    note = payload.get('admin_note', '') if payload else ''
+    if (
+        not isinstance(status, str)
+        or status not in dict(CaretakerIncidentReport.STATUS_CHOICES)
+        or not isinstance(note, str)
+        or len(note) > 5000
+    ):
+        return JsonResponse({'error': 'Choose a valid incident status and response.'}, status=400)
+
+    incident = get_object_or_404(CaretakerIncidentReport, pk=incident_id)
+    incident.status = status
+    incident.admin_note = note.strip()
+    incident.reviewed_by = request.user
+    incident.reviewed_at = timezone.now()
+    incident.save(update_fields=(
+        'status',
+        'admin_note',
+        'reviewed_by',
+        'reviewed_at',
+        'updated_at',
+    ))
+    _record_activity(
+        request.user,
+        f'incident_{status}',
+        f'Incident report {incident.pk} was marked {status}.',
+    )
+    return JsonResponse({
+        'id': incident.pk,
+        'status': incident.status,
+        'reviewed_at': incident.reviewed_at.isoformat(),
+    })
 
 
 @require_POST

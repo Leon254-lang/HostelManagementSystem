@@ -329,6 +329,184 @@ class CaretakerNotification(models.Model):
         ]
 
 
+class CaretakerHostelRecord(models.Model):
+    caretaker = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name='+',
+        null=True,
+        blank=True,
+    )
+    owner_hostel = models.ForeignKey(
+        OwnerHostel,
+        on_delete=models.CASCADE,
+        related_name='+',
+        null=True,
+        blank=True,
+    )
+    campus_hostel_slug = models.SlugField(max_length=80, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        abstract = True
+
+
+class CaretakerVisitorLog(CaretakerHostelRecord):
+    visitor_name = models.CharField(max_length=120)
+    resident_name = models.CharField(max_length=180)
+    purpose = models.CharField(max_length=500)
+    arrived_at = models.DateTimeField(default=timezone.now)
+    departed_at = models.DateTimeField(null=True, blank=True)
+    departed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name='+',
+        null=True,
+        blank=True,
+    )
+
+    class Meta:
+        ordering = ('-arrived_at',)
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(owner_hostel__isnull=False, campus_hostel_slug__isnull=True)
+                    | models.Q(owner_hostel__isnull=True, campus_hostel_slug__isnull=False)
+                ),
+                name='visitor_log_one_hostel_type',
+            ),
+        ]
+
+
+class CaretakerIncidentReport(CaretakerHostelRecord):
+    CATEGORY_CHOICES = (
+        ('safety', 'Safety'),
+        ('security', 'Security'),
+        ('property', 'Property damage'),
+        ('medical', 'Medical'),
+        ('other', 'Other'),
+    )
+    SEVERITY_CHOICES = (
+        ('low', 'Low'),
+        ('medium', 'Medium'),
+        ('high', 'High'),
+        ('critical', 'Critical'),
+    )
+    STATUS_CHOICES = (
+        ('reported', 'Reported'),
+        ('in_progress', 'In progress'),
+        ('resolved', 'Resolved'),
+    )
+
+    category = models.CharField(max_length=12, choices=CATEGORY_CHOICES)
+    severity = models.CharField(max_length=10, choices=SEVERITY_CHOICES)
+    subject = models.CharField(max_length=180)
+    description = models.TextField(max_length=5000)
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default='reported')
+    admin_note = models.TextField(max_length=5000, blank=True)
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name='+',
+        null=True,
+        blank=True,
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ('-created_at',)
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(owner_hostel__isnull=False, campus_hostel_slug__isnull=True)
+                    | models.Q(owner_hostel__isnull=True, campus_hostel_slug__isnull=False)
+                ),
+                name='incident_report_one_hostel_type',
+            ),
+        ]
+
+
+class CaretakerRoomInspection(CaretakerHostelRecord):
+    RESULT_CHOICES = (
+        ('passed', 'Passed'),
+        ('attention_required', 'Attention required'),
+    )
+
+    inspection_date = models.DateField(default=timezone.localdate)
+    checklist = models.JSONField(default=dict)
+    findings = models.TextField(max_length=5000, blank=True)
+    result = models.CharField(
+        max_length=20,
+        choices=RESULT_CHOICES,
+        default='passed',
+    )
+
+    class Meta:
+        ordering = ('-inspection_date', '-created_at')
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(owner_hostel__isnull=False, campus_hostel_slug__isnull=True)
+                    | models.Q(owner_hostel__isnull=True, campus_hostel_slug__isnull=False)
+                ),
+                name='room_inspection_one_hostel_type',
+            ),
+        ]
+
+
+class CaretakerInventoryItem(CaretakerHostelRecord):
+    CONDITION_CHOICES = (
+        ('good', 'Good'),
+        ('needs_repair', 'Needs repair'),
+        ('missing', 'Missing'),
+    )
+
+    name = models.CharField(max_length=160)
+    quantity = models.PositiveIntegerField(default=1)
+    condition = models.CharField(max_length=12, choices=CONDITION_CHOICES, default='good')
+    location = models.CharField(max_length=120, blank=True)
+    notes = models.TextField(max_length=2000, blank=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name='+',
+        null=True,
+        blank=True,
+    )
+
+    class Meta:
+        ordering = ('name',)
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(owner_hostel__isnull=False, campus_hostel_slug__isnull=True)
+                    | models.Q(owner_hostel__isnull=True, campus_hostel_slug__isnull=False)
+                ),
+                name='inventory_item_one_hostel_type',
+            ),
+        ]
+
+
+class CaretakerAnnouncement(CaretakerHostelRecord):
+    title = models.CharField(max_length=160)
+    message = models.TextField(max_length=5000)
+    published_at = models.DateTimeField(default=timezone.now)
+    expires_on = models.DateField(null=True, blank=True)
+
+    class Meta:
+        ordering = ('-published_at',)
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(owner_hostel__isnull=False, campus_hostel_slug__isnull=True)
+                    | models.Q(owner_hostel__isnull=True, campus_hostel_slug__isnull=False)
+                ),
+                name='caretaker_announcement_one_hostel_type',
+            ),
+        ]
+
+
 class OwnerBuilding(models.Model):
     hostel = models.ForeignKey(
         OwnerHostel,
@@ -470,6 +648,7 @@ class OwnerBooking(models.Model):
     bed_confirmed_at = models.DateTimeField(null=True, blank=True)
     rules_acknowledged_at = models.DateTimeField(null=True, blank=True)
     move_in_date = models.DateField(null=True, blank=True)
+    student_check_in_requested_at = models.DateTimeField(null=True, blank=True)
     departure_recorded_at = models.DateTimeField(null=True, blank=True)
     departure_recorded_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -804,6 +983,7 @@ class Booking(models.Model):
     bed_confirmed_at = models.DateTimeField(null=True, blank=True)
     rules_acknowledged_at = models.DateTimeField(null=True, blank=True)
     move_in_date = models.DateField(null=True, blank=True)
+    student_check_in_requested_at = models.DateTimeField(null=True, blank=True)
     departure_recorded_at = models.DateTimeField(null=True, blank=True)
     departure_recorded_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,

@@ -33,6 +33,11 @@ urlpatterns = [
         name='student-checkout-request',
     ),
     path(
+        'students/bookings/<str:booking_type>/<int:booking_id>/check-in-request/',
+        views.student_check_in_request,
+        name='student-check-in-request',
+    ),
+    path(
         'students/checkouts/<int:checkout_id>/response/',
         views.student_checkout_response,
         name='student-checkout-response',
@@ -64,6 +69,11 @@ urlpatterns = [
         views.admin_maintenance_decision,
         name='admin-maintenance-decision',
     ),
+    path(
+        'admin/incidents/<int:incident_id>/decision/',
+        views.admin_incident_decision,
+        name='admin-incident-decision',
+    ),
     path('caretaker/dashboard/', views.caretaker_dashboard, name='caretaker-dashboard'),
     path('caretaker/reports/', views.caretaker_report, name='caretaker-report'),
     path('caretaker/notifications/', views.caretaker_notifications, name='caretaker-notifications'),
@@ -71,6 +81,29 @@ urlpatterns = [
         'caretaker/bookings/<str:booking_type>/<int:booking_id>/attendance/',
         views.caretaker_booking_attendance,
         name='caretaker-booking-attendance',
+    ),
+    path('caretaker/visitors/', views.caretaker_visitor_create, name='caretaker-visitor-create'),
+    path(
+        'caretaker/visitors/<int:visitor_id>/checkout/',
+        views.caretaker_visitor_checkout,
+        name='caretaker-visitor-checkout',
+    ),
+    path('caretaker/incidents/', views.caretaker_incident_create, name='caretaker-incident-create'),
+    path(
+        'caretaker/inspections/',
+        views.caretaker_room_inspection_create,
+        name='caretaker-room-inspection-create',
+    ),
+    path('caretaker/inventory/', views.caretaker_inventory_create, name='caretaker-inventory-create'),
+    path(
+        'caretaker/inventory/<int:item_id>/update/',
+        views.caretaker_inventory_update,
+        name='caretaker-inventory-update',
+    ),
+    path(
+        'caretaker/announcements/',
+        views.caretaker_announcement_create,
+        name='caretaker-announcement-create',
     ),
     path('caretaker/maintenance/', views.caretaker_report_maintenance, name='caretaker-maintenance-create'),
     path('finance/dashboard/', views.finance_dashboard, name='finance-dashboard'),

@@ -14,8 +14,13 @@ from django.utils import timezone
 from .models import (
     Booking,
     CampusBed,
+    CaretakerAnnouncement,
     CaretakerHostelAssignment,
+    CaretakerIncidentReport,
+    CaretakerInventoryItem,
     CaretakerNotification,
+    CaretakerRoomInspection,
+    CaretakerVisitorLog,
     CheckoutRequest,
     Complaint,
     ContactMessage,
@@ -2276,6 +2281,127 @@ class HostelCaretakerApiTests(TestCase):
         self.assertNotIn('KENDRICK', report)
         self.assertNotIn('Another Student', report)
 
+    def test_caretaker_can_manage_hostel_operations_and_records(self):
+        caretaker_data = self.create_caretaker()
+        caretaker = get_user_model().objects.get(pk=caretaker_data['id'])
+        client = Client()
+        client.force_login(caretaker)
+        hostel = {'kind': 'campus', 'slug': 'hostel-1'}
+
+        visitor = client.post(
+            reverse('caretaker-visitor-create'),
+            data=json.dumps({
+                **hostel,
+                'visitor_name': 'Jane Visitor',
+                'resident_name': 'Allocated Student',
+                'purpose': 'Deliver supplies',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(visitor.status_code, 201)
+        checkout = client.post(
+            reverse('caretaker-visitor-checkout', args=[visitor.json()['id']]),
+        )
+        self.assertEqual(checkout.status_code, 200)
+        self.assertTrue(CaretakerVisitorLog.objects.filter(
+            pk=visitor.json()['id'],
+            departed_at__isnull=False,
+        ).exists())
+
+        incident = client.post(
+            reverse('caretaker-incident-create'),
+            data=json.dumps({
+                **hostel,
+                'category': 'security',
+                'severity': 'high',
+                'subject': 'Gate door issue',
+                'description': 'The main gate door does not latch securely.',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(incident.status_code, 201)
+        self.assertTrue(CaretakerIncidentReport.objects.filter(
+            pk=incident.json()['id'],
+            status='reported',
+        ).exists())
+
+        inspection = client.post(
+            reverse('caretaker-room-inspection-create'),
+            data=json.dumps({
+                **hostel,
+                'inspection_date': date.today().isoformat(),
+                'findings': 'Replace one corridor bulb.',
+                'checklist': {
+                    'rooms_clean': True,
+                    'bathrooms_clean': True,
+                    'common_areas_clean': True,
+                    'safety_equipment_present': False,
+                },
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(inspection.status_code, 201)
+        self.assertEqual(inspection.json()['result'], 'attention_required')
+        self.assertTrue(CaretakerRoomInspection.objects.filter(
+            pk=inspection.json()['id'],
+        ).exists())
+
+        inventory = client.post(
+            reverse('caretaker-inventory-create'),
+            data=json.dumps({
+                **hostel,
+                'name': 'Fire extinguisher',
+                'quantity': 2,
+                'condition': 'good',
+                'location': 'Main corridor',
+                'notes': 'Annual inspection completed.',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(inventory.status_code, 201)
+        inventory_id = inventory.json()['id']
+        inventory_update = client.post(
+            reverse('caretaker-inventory-update', args=[inventory_id]),
+            data=json.dumps({
+                'name': 'Fire extinguisher',
+                'quantity': 1,
+                'condition': 'needs_repair',
+                'location': 'Main corridor',
+                'notes': 'One unit removed for servicing.',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(inventory_update.status_code, 200)
+        self.assertTrue(CaretakerInventoryItem.objects.filter(
+            pk=inventory_id,
+            quantity=1,
+            condition='needs_repair',
+        ).exists())
+
+        announcement = client.post(
+            reverse('caretaker-announcement-create'),
+            data=json.dumps({
+                **hostel,
+                'title': 'Water maintenance',
+                'message': 'Water will be restored by 4 PM.',
+                'expires_on': (date.today() + timedelta(days=1)).isoformat(),
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(announcement.status_code, 201)
+        self.assertTrue(CaretakerAnnouncement.objects.filter(
+            pk=announcement.json()['id'],
+        ).exists())
+
+        dashboard = client.get(reverse('caretaker-dashboard'))
+        self.assertEqual(dashboard.status_code, 200)
+        payload = dashboard.json()
+        self.assertEqual(len(payload['visitor_logs']), 1)
+        self.assertEqual(len(payload['incident_reports']), 1)
+        self.assertEqual(len(payload['inspections']), 1)
+        self.assertEqual(len(payload['inventory_items']), 1)
+        self.assertEqual(len(payload['announcements']), 1)
+
     def test_assigned_caretaker_cannot_bypass_managed_checkout_finalization(self):
         self.create_caretaker()
         login = self.client.post(
@@ -2294,6 +2420,30 @@ class HostelCaretakerApiTests(TestCase):
         self.assertEqual(dashboard.status_code, 200)
         self.assertEqual(len(dashboard.json()['hostels']), 2)
         self.assertEqual(len(dashboard.json()['bookings']), 2)
+        student_client = Client()
+        student_client.force_login(self.student)
+        student_request = student_client.post(
+            reverse(
+                'student-check-in-request',
+                args=['campus', self.campus_booking.pk],
+            ),
+            data=json.dumps({}),
+            content_type='application/json',
+        )
+        self.assertEqual(student_request.status_code, 200)
+        self.assertIsNotNone(student_request.json()['student_check_in_requested_at'])
+        student_dashboard = student_client.get(reverse('student-dashboard')).json()
+        campus_application = next(
+            item for item in student_dashboard['applications']
+            if item['kind'] == 'campus' and item['id'] == self.campus_booking.pk
+        )
+        self.assertIsNotNone(campus_application['student_check_in_requested_at'])
+        caretaker_dashboard = self.client.get(reverse('caretaker-dashboard')).json()
+        campus_payload = next(
+            item for item in caretaker_dashboard['bookings']
+            if item['type'] == 'campus'
+        )
+        self.assertIsNotNone(campus_payload['student_check_in_requested_at'])
         self.assertEqual(
             sum(hostel['allocated_students'] for hostel in dashboard.json()['hostels']),
             2,
